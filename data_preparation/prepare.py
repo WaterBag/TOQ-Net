@@ -37,8 +37,7 @@ def external_inputs(args):
         from . import eicu
         _, cohort, f = eicu.build_hourly_dataset(args.db_root,args.work,args.chunk_size)
         s = eicu.calculate_sofa(f,args.work)
-        eligible = s.groupby("stay_id").sofa_total.max().ge(2)
-        f = f[f.stay_id.isin(eligible.index[eligible])]
+        cohort, f, s = eicu.filter_sofa_cohort(cohort, f, s, min_sofa=2)
         duration = cohort.set_index("patientunitstayid").unitdischargeoffset/60
     else:
         cohort,f = amsterdam.build_hourly_dataset(args.db_root,args.work,args.chunk_size,"sepsis3",args.sepsis3)
@@ -71,8 +70,9 @@ def write_packet(args, f, s, duration):
         train,val,test = np.split(order,[n_train,n_train+n_val])
         indices = dict(train=train,val=val,test=test)
         mean,std = np.zeros(38,np.float32),np.ones(38,np.float32)
+        in_fu = np.arange(72)[None, :] < np.minimum(followup[train], 72.0)[:, None]
         for i in range(38):
-            observed=raw[train,:,i][mask[train,:,i]]
+            observed=raw[train,:,i][mask[train,:,i] & in_fu]
             if observed.size:
                 mean[i]=observed.mean()
                 sd=observed.std()

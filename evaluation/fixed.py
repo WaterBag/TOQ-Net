@@ -16,8 +16,8 @@ def read_prediction(path):
     p, y, m = d["prob"], d["target"], d["mask"]
     if m.dtype != bool or p.shape != (*m.shape, 6) or y.shape != p.shape:
         raise ValueError("Inconsistent query dimensions")
-    if m.shape[1] != 72 - int(d["horizon"]) or not np.all(m.any(axis=1)):
-        raise ValueError("Invalid query range or empty stay")
+    if m.shape[1] != 72 - int(d["horizon"]) or not m.any():
+        raise ValueError("Invalid query range or empty cohort")
     if len(d["ids"]) != len(p) or len(np.unique(d["ids"])) != len(p):
         raise ValueError("Expected one unique stay per patient")
     if not np.isin(y, (0, 1)).all() or not ((p >= 0) & (p <= 1)).all():

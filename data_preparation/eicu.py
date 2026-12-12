@@ -33,7 +33,7 @@ AGG = {
 }
 
 RANGE_LIMITS = {
-    "hr": (0, 300), "sbp": (0, 400), "dbp": (0, 300), "map": (0, 300), "rr": (0, 100),
+    "hr": (0, 300), "sbp": (1, 400), "dbp": (1, 300), "map": (1, 300), "rr": (0, 100),
     "spo2": (0, 100), "temp": (20, 45), "fio2": (21, 100), "po2": (0, 1000), "pco2": (0, 500),
     "ph": (6.5, 8.5), "sodium": (100, 180), "potassium": (0, 15), "chloride": (50, 150),
     "bicarbonate": (0, 60), "glucose": (0, 2000), "creatinine": (0, 20), "bun": (0, 200),
@@ -72,7 +72,7 @@ LAB_MAP = {
 }
 
 INFECTION_RE = re.compile(
-    r"sepsis|septic|pneumonia|infect|abscess|bacteremia|meningitis|endocarditis|peritonitis|cholangitis|uti|urinary tract",
+    r"sepsis|septic|pneumonia|infect|abscess|bacteremia|meningitis|endocarditis|peritonitis|cholangitis|\buti\b|urinary tract",
     re.IGNORECASE,
 )
 
@@ -184,7 +184,7 @@ def build_vitals(con: duckdb.DuckDBPyConnection, db_root: Path) -> dict[str, pd.
     periodic = duck_query(con, f"""
         SELECT patientunitstayid AS stay_id,
                CAST(floor(observationoffset / 60.0) AS INTEGER) AS hour,
-               avg(heartrate) AS hr,
+               max(heartrate) AS hr,
                min(systemicsystolic) AS sbp,
                min(systemicdiastolic) AS dbp,
                min(systemicmean) AS map,
@@ -328,10 +328,11 @@ def build_respiratory_care_vent(con: duckdb.DuckDBPyConnection, db_root: Path) -
                ventendoffset
         FROM read_csv_auto('{path}', strict_mode=false)
         JOIN cohort_ids ON patientunitstayid = stay_id
-        WHERE (
+        WHERE respcarestatusoffset >= 0 AND respcarestatusoffset < {HOURS * 60}
+          AND (
               (ventstartoffset IS NOT NULL AND ventstartoffset < {HOURS * 60})
               OR lower(airwaytype) IN ('oral ett', 'nasal ett', 'tracheostomy', 'cricothyrotomy', 'double-lumen tube')
-        )
+          )
     """)
     if rows.empty:
         return pd.DataFrame(columns=["stay_id", "hour", "orig_vent"])
@@ -344,18 +345,25 @@ def build_respiratory_care_vent(con: duckdb.DuckDBPyConnection, db_root: Path) -
                 records.append((int(row.stay_id), hour, 1.0))
         if pd.isna(row.ventstartoffset):
             continue
-        start = max(0, int(np.floor(float(row.ventstartoffset) / 60.0)))
-        end_offset = row.ventendoffset
-        if pd.isna(end_offset) or float(end_offset) <= float(row.ventstartoffset):
+        vstart = float(row.ventstartoffset)
+        vend = None if pd.isna(row.ventendoffset) else float(row.ventendoffset)
+        # Reject eICU placeholder 0/0 intervals and pre-ICU starts without positive ICU end
+        if vstart == 0.0 and (vend is None or vend == 0.0):
+            continue
+        if vstart < 0.0 and (vend is None or vend <= 0.0):
+            continue
+        start = max(0, int(np.floor(vstart / 60.0)))
+        if vend is None or vend <= vstart:
             end = start
         else:
-            end = min(HOURS - 1, int(np.floor((float(end_offset) - 1) / 60.0)))
-        for hour in range(start, min(end, HOURS - 1) + 1):
-            records.append((int(row.stay_id), hour, 1.0))
+            end = min(HOURS - 1, int(np.floor((vend - 1.0) / 60.0)))
+        if start < HOURS and end >= start:
+            for hour in range(start, min(end, HOURS - 1) + 1):
+                records.append((int(row.stay_id), hour, 1.0))
     return clean_feature_frame(pd.DataFrame(records, columns=["stay_id", "hour", "orig_vent"]), "orig_vent")
 
 
-def build_gcs(con: duckdb.DuckDBPyConnection, db_root: Path) -> pd.DataFrame:
+def build_nurse_charting(con: duckdb.DuckDBPyConnection, db_root: Path) -> dict[str, pd.DataFrame]:
     path = csv_path(db_root, "nurseCharting")
     rows = duck_query(con, f"""
         SELECT patientunitstayid AS stay_id,
@@ -369,16 +377,42 @@ def build_gcs(con: duckdb.DuckDBPyConnection, db_root: Path) -> pd.DataFrame:
           AND (
               lower(nursingchartcelltypevallabel) LIKE '%glasgow coma score%'
               OR lower(nursingchartcelltypevallabel) LIKE '%score (glasgow coma scale)%'
+              OR lower(nursingchartcelltypevallabel) = 'temperature'
           )
     """)
+    out: dict[str, pd.DataFrame] = {}
     if rows.empty:
-        return pd.DataFrame(columns=["stay_id", "hour", "gcs"])
-    rows["score"] = parse_numeric_text(rows["nursingchartvalue"])
-    total = rows[
-        rows["nursingchartcelltypevalname"].astype(str).str.contains("GCS Total|Value", case=False, na=False)
-        & rows["score"].between(3, 15)
-    ].copy()
-    return clean_feature_frame(total[["stay_id", "hour", "score"]].rename(columns={"score": "gcs"}), "gcs")
+        return {"gcs": pd.DataFrame(columns=["stay_id", "hour", "gcs"]), "temp": pd.DataFrame(columns=["stay_id", "hour", "temp"])}
+    lbl = rows["nursingchartcelltypevallabel"].astype(str).str.lower()
+    valname = rows["nursingchartcelltypevalname"].astype(str)
+
+    gcs_rows = rows[lbl.str.contains("glasgow coma", regex=False, na=False)].copy()
+    if not gcs_rows.empty:
+        gcs_rows["score"] = parse_numeric_text(gcs_rows["nursingchartvalue"])
+        total = gcs_rows[
+            valname.loc[gcs_rows.index].str.contains("GCS Total|Value", case=False, na=False)
+            & gcs_rows["score"].between(3, 15)
+        ].copy()
+        out["gcs"] = clean_feature_frame(total[["stay_id", "hour", "score"]].rename(columns={"score": "gcs"}), "gcs")
+    else:
+        out["gcs"] = pd.DataFrame(columns=["stay_id", "hour", "gcs"])
+
+    temp_rows = rows[lbl == "temperature"].copy()
+    if not temp_rows.empty:
+        tval = parse_numeric_text(temp_rows["nursingchartvalue"])
+        tname = valname.loc[temp_rows.index].str.lower()
+        is_c = tname.str.contains("(c)", regex=False, na=False)
+        is_f = tname.str.contains("(f)", regex=False, na=False)
+        temp_c = np.where(is_f | (~is_c & (tval > 50.0)), (tval - 32.0) / 1.8, tval)
+        temp_rows["temp"] = np.where(is_c | is_f, temp_c, np.nan)
+        out["temp"] = clean_feature_frame(temp_rows[["stay_id", "hour", "temp"]].dropna(), "temp")
+    else:
+        out["temp"] = pd.DataFrame(columns=["stay_id", "hour", "temp"])
+    return out
+
+
+def build_gcs(con: duckdb.DuckDBPyConnection, db_root: Path) -> pd.DataFrame:
+    return build_nurse_charting(con, db_root)["gcs"]
 
 
 def build_vasopressors(con: duckdb.DuckDBPyConnection, db_root: Path) -> dict[str, pd.DataFrame]:
@@ -397,13 +431,18 @@ def build_vasopressors(con: duckdb.DuckDBPyConnection, db_root: Path) -> dict[st
               OR lower(drugname) LIKE '%epinephrine%'
               OR lower(drugname) LIKE '%epinepherine%'
               OR lower(drugname) LIKE '%norepinephrine%'
+              OR lower(drugname) LIKE '%levophed%'
           )
     """)
     out = {}
     if rows.empty:
         return out
+    rate = parse_numeric_text(rows["drugrate"])
+    rows = rows[rate.notna() & (rate > 0)].copy()
+    if rows.empty:
+        return out
     name = rows["drugname"].astype(str).str.lower()
-    is_norepi = name.str.contains("norepinephrine", regex=False, na=False)
+    is_norepi = name.str.contains("norepinephrine|levophed", regex=True, na=False)
     for feature, match_mask in [
         ("orig_dobutamine", name.str.contains("dobutamine", regex=False, na=False)),
         ("orig_dopamine", name.str.contains("dopamine", regex=False, na=False)),
@@ -434,13 +473,20 @@ def build_urine(con: duckdb.DuckDBPyConnection, db_root: Path) -> pd.DataFrame:
               OR lower(celllabel) LIKE '%foley%'
               OR lower(cellpath) LIKE '%foley%'
           )
+          AND NOT (
+              lower(coalesce(celllabel, '')) LIKE '%count%'
+              OR lower(coalesce(celllabel, '')) LIKE '%occurrence%'
+              OR lower(coalesce(cellpath, '')) LIKE '%count%'
+              OR lower(coalesce(cellpath, '')) LIKE '%occurrence%'
+          )
     """)
     if rows.empty:
         return pd.DataFrame(columns=["stay_id", "hour", "orig_urineoutput"])
     rows["orig_urineoutput"] = pd.to_numeric(rows["cellvaluenumeric"], errors="coerce")
     rows["orig_urineoutput"] = rows["orig_urineoutput"].fillna(pd.to_numeric(rows["outputtotal"], errors="coerce"))
     rows = rows[(rows["orig_urineoutput"] >= 0) & (rows["orig_urineoutput"] <= 5000)].copy()
-    return clean_feature_frame(rows[["stay_id", "hour", "orig_urineoutput"]], "orig_urineoutput")
+    hourly = clean_feature_frame(rows[["stay_id", "hour", "orig_urineoutput"]], "orig_urineoutput")
+    return hourly[(hourly["orig_urineoutput"] >= 0) & (hourly["orig_urineoutput"] <= 5000)].copy()
 
 
 def build_hourly_dataset(db_root: Path, out_dir: Path, chunk_size: int) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
@@ -460,17 +506,23 @@ def build_hourly_dataset(db_root: Path, out_dir: Path, chunk_size: int) -> tuple
     for col in ORIG38 + ["fio2"]:
         grid[col] = np.nan
 
+    def merge_feature_frames(target: dict[str, pd.DataFrame], incoming: dict[str, pd.DataFrame]) -> None:
+        for feature, df in incoming.items():
+            if feature in target and not target[feature].empty:
+                target[feature] = clean_feature_frame(
+                    pd.concat([target[feature], df], ignore_index=True), feature
+                )
+            else:
+                target[feature] = df
+
     feature_frames: dict[str, pd.DataFrame] = {}
-    feature_frames.update(build_vitals(con, db_root))
-    feature_frames.update(build_labs(con, db_root))
-    feature_frames.update(build_respiration(con, db_root))
-    feature_frames["orig_vent"] = clean_feature_frame(
-        pd.concat([feature_frames.get("orig_vent", pd.DataFrame()), build_respiratory_care_vent(con, db_root)], ignore_index=True),
-        "orig_vent",
-    )
-    feature_frames["gcs"] = build_gcs(con, db_root)
-    feature_frames.update(build_vasopressors(con, db_root))
-    feature_frames["orig_urineoutput"] = build_urine(con, db_root)
+    merge_feature_frames(feature_frames, build_vitals(con, db_root))
+    merge_feature_frames(feature_frames, build_labs(con, db_root))
+    merge_feature_frames(feature_frames, build_respiration(con, db_root))
+    merge_feature_frames(feature_frames, {"orig_vent": build_respiratory_care_vent(con, db_root)})
+    merge_feature_frames(feature_frames, build_nurse_charting(con, db_root))
+    merge_feature_frames(feature_frames, build_vasopressors(con, db_root))
+    merge_feature_frames(feature_frames, {"orig_urineoutput": build_urine(con, db_root)})
 
     for feature, df in feature_frames.items():
         grid = add_feature(grid, df, feature)
@@ -523,7 +575,7 @@ def add_oxygenation_features(grid: pd.DataFrame, out_dir: Path) -> pd.DataFrame:
     oxygenation.loc[sf_fallback] = sf_equiv_pf.loc[sf_fallback]
     source.loc[sf_fallback] = "SF_fallback"
 
-    df["pao2fio2"] = oxygenation
+    df["pao2fio2"] = oxygenation.clip(lower=0.0, upper=1000.0)
     source_df = pd.DataFrame(
         {
             "stay_id": df["stay_id"].astype(int),
@@ -589,3 +641,22 @@ def calculate_sofa(features: pd.DataFrame, out_dir: Path) -> pd.DataFrame:
     out = df[["stay_id", "hour", "sofa_resp", "sofa_coag", "sofa_liver", "sofa_cv", "sofa_cns", "sofa_renal", "sofa_total"]]
     out.to_csv(out_dir / "eicu_hourly_sofa_approx_all_infection_candidates.csv", index=False)
     return out
+
+
+def filter_sofa_cohort(
+    cohort: pd.DataFrame,
+    features: pd.DataFrame,
+    sofa: pd.DataFrame,
+    min_sofa: int = 2,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Keep only stays with total SOFA >= min_sofa within actual ICU follow-up hours."""
+    followup_hours = (
+        pd.to_numeric(cohort.set_index("patientunitstayid")["unitdischargeoffset"], errors="coerce") / 60.0
+    ).clip(upper=float(HOURS))
+    valid_hours = sofa["hour"] < sofa["stay_id"].map(followup_hours).fillna(float(HOURS))
+    max_sofa = sofa.loc[valid_hours].groupby("stay_id")["sofa_total"].max()
+    keep_ids = set(max_sofa[max_sofa >= min_sofa].index.astype(int))
+    cohort_out = cohort[cohort["patientunitstayid"].astype(int).isin(keep_ids)].sort_values("patientunitstayid").copy()
+    features_out = features[features["stay_id"].astype(int).isin(keep_ids)].sort_values(["stay_id", "hour"]).copy()
+    sofa_out = sofa[sofa["stay_id"].astype(int).isin(keep_ids)].sort_values(["stay_id", "hour"]).copy()
+    return cohort_out, features_out, sofa_out

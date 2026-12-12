@@ -30,13 +30,13 @@ FEATURE_MAP: dict[int, list[str]] = {
     6709: ["spo2"],
     8658: ["temp"], 8659: ["temp"], 8662: ["temp"], 13058: ["temp"], 13059: ["temp"],
     13060: ["temp"], 13061: ["temp"], 13062: ["temp"], 13063: ["temp"], 13952: ["temp"], 16110: ["temp"],
-    6848: ["ph"], 12310: ["ph"], 13080: ["ph"], 14467: ["ph"], 16629: ["ph"],
+    6848: ["ph"], 12310: ["ph"], 13080: ["ph"], 14467: ["ph"], 16625: ["ph"],
     7433: ["po2"], 9996: ["po2"], 21214: ["po2"],
     6846: ["pco2"], 9990: ["pco2"], 21213: ["pco2"],
     10053: ["lactate"],
     6779: ["wbc"], 9965: ["wbc"], 13073: ["wbc"], 14475: ["wbc"], 16633: ["wbc"],
-    6778: ["hemoglobin"],
-    6777: ["hematocrit"], 13074: ["hematocrit"], 14473: ["hematocrit"], 16631: ["hematocrit"],
+    6778: ["hemoglobin"], 9960: ["hemoglobin"], 10286: ["hemoglobin"],
+    6777: ["hematocrit"], 11423: ["hematocrit"], 11545: ["hematocrit"], 13074: ["hematocrit"], 14473: ["hematocrit"], 16631: ["hematocrit"],
     6797: ["platelet"], 9964: ["platelet"], 10409: ["platelet"], 14252: ["platelet"],
     6850: ["bun"], 9943: ["bun"],
     6836: ["creatinine"], 9941: ["creatinine"], 13069: ["creatinine"], 14479: ["creatinine"], 16637: ["creatinine"],
@@ -47,16 +47,15 @@ FEATURE_MAP: dict[int, list[str]] = {
     9559: ["aniongap"],
     6810: ["bicarbonate"], 9992: ["bicarbonate"],
     6833: ["glucose"], 9947: ["glucose"], 9557: ["glucose"],
-    6789: ["pt"],
+    6789: ["inr"], 11893: ["inr"], 11894: ["inr"],
     11944: ["ptt"], 17982: ["ptt"],
-    11893: ["inr"], 11894: ["inr"],
     6800: ["alt"], 11978: ["alt"],
     6806: ["ast"], 11990: ["ast"],
     9945: ["bilirubin_total"], 6813: ["bilirubin_total"],
     8794: ["orig_urineoutput"], 8796: ["orig_urineoutput"], 8798: ["orig_urineoutput"],
     8800: ["orig_urineoutput"], 8803: ["orig_urineoutput"], 10743: ["orig_urineoutput"], 10745: ["orig_urineoutput"],
     19921: ["orig_urineoutput"], 19922: ["orig_urineoutput"],
-    6699: ["fio2"], 13076: ["fio2"], 14471: ["fio2"], 16246: ["fio2"], 16629: ["fio2"],
+    6699: ["fio2"], 16246: ["fio2"],
 }
 
 AGG = {
@@ -67,7 +66,7 @@ AGG = {
 }
 
 RANGE_LIMITS = {
-    "hr": (0, 300), "sbp": (0, 400), "dbp": (0, 300), "map": (0, 300), "rr": (0, 100),
+    "hr": (0, 300), "sbp": (1, 400), "dbp": (1, 300), "map": (1, 300), "rr": (0, 100),
     "spo2": (0, 100), "temp": (20, 45), "fio2": (21, 100), "po2": (0, 1000), "pco2": (0, 500),
     "ph": (6.5, 8.5), "sodium": (100, 180), "potassium": (0, 15), "chloride": (50, 150),
     "bicarbonate": (0, 60), "glucose": (0, 2000), "creatinine": (0, 20), "bun": (0, 200),
@@ -106,7 +105,7 @@ DRUG_FEATURES = {
 }
 
 O2_FLOW_ITEMIDS = {8845, 10387, 18587}
-FIO2_SUPPORT_ITEMIDS = {6699, 12279, 12282, 12329, 12369, 13076, 14471, 16246, 16629, 20134, 20656}
+FIO2_SUPPORT_ITEMIDS = {6699, 12279, 12282, 12329, 12369, 16246, 20134, 20656}
 PO2_ITEMIDS = {7433, 9996, 21214}
 O2_DEVICE_ITEMID = 8189
 SPECIMEN_SOURCE_ITEMID = 11646
@@ -249,10 +248,51 @@ def build_cohort(
     return cohort
 
 
-def build_numeric_features(db_root: Path, cohort: pd.DataFrame, chunk_size: int) -> dict[str, pd.DataFrame]:
+def load_specimen_sources(db_root: Path, cohort: pd.DataFrame, chunk_size: int) -> pd.DataFrame:
+    admission_ids = set(cohort["admissionid"].astype(int))
+    admitted_map = cohort_admittedat_map(cohort)
+    source_path = db_root / "data" / "freetextitems.csv"
+    if not source_path.exists():
+        return pd.DataFrame(columns=["admissionid", "measuredat", "specimen_source"])
+    source_parts = []
+    for chunk in pd.read_csv(
+        source_path,
+        encoding="latin1",
+        usecols=["admissionid", "itemid", "value", "measuredat"],
+        chunksize=chunk_size,
+    ):
+        chunk = chunk[chunk["admissionid"].isin(admission_ids) & (chunk["itemid"] == SPECIMEN_SOURCE_ITEMID)].copy()
+        if not chunk.empty:
+            admittedat = chunk["admissionid"].astype(int).map(admitted_map).astype("float64")
+            chunk["measuredat"] = pd.to_numeric(chunk["measuredat"], errors="coerce") - admittedat
+            source_parts.append(chunk[["admissionid", "measuredat", "value"]])
+    specimen = (
+        pd.concat(source_parts, ignore_index=True)
+        if source_parts
+        else pd.DataFrame(columns=["admissionid", "measuredat", "value"])
+    )
+    return specimen.rename(columns={"value": "specimen_source"})
+
+
+def filter_arterial_po2(df: pd.DataFrame, specimen: pd.DataFrame) -> pd.DataFrame:
+    if df.empty or specimen.empty:
+        return df
+    merged = df.merge(specimen, on=["admissionid", "measuredat"], how="left")
+    arterial = merged["specimen_source"].isna() | merged["specimen_source"].astype(str).str.contains("art", case=False, na=False)
+    return merged.loc[arterial, df.columns].copy()
+
+
+def build_numeric_features(
+    db_root: Path,
+    cohort: pd.DataFrame,
+    chunk_size: int,
+    specimen: pd.DataFrame | None = None,
+) -> dict[str, pd.DataFrame]:
     admission_ids = set(cohort["admissionid"].astype(int))
     admitted_map = cohort_admittedat_map(cohort)
     selected_itemids = set(FEATURE_MAP)
+    if specimen is None:
+        specimen = load_specimen_sources(db_root, cohort, chunk_size)
     frames: dict[str, list[pd.DataFrame]] = {name: [] for name in set(sum(FEATURE_MAP.values(), []))}
     usecols = ["admissionid", "itemid", "value", "unitid", "measuredat"]
     for chunk in pd.read_csv(db_root / "data" / "numericitems.csv", encoding="latin1", usecols=usecols, chunksize=chunk_size):
@@ -260,11 +300,16 @@ def build_numeric_features(db_root: Path, cohort: pd.DataFrame, chunk_size: int)
         if chunk.empty:
             continue
         admittedat = chunk["admissionid"].astype(int).map(admitted_map).astype("float64")
-        chunk["hour"] = rel_hour_ms(pd.to_numeric(chunk["measuredat"], errors="coerce") - admittedat)
+        chunk["measuredat"] = pd.to_numeric(chunk["measuredat"], errors="coerce") - admittedat
+        chunk["hour"] = rel_hour_ms(chunk["measuredat"])
         chunk = chunk[(chunk["hour"] >= 0) & (chunk["hour"] < HOURS)].copy()
         if chunk.empty:
             continue
         for itemid, item_chunk in chunk.groupby("itemid"):
+            if int(itemid) in PO2_ITEMIDS:
+                item_chunk = filter_arterial_po2(item_chunk, specimen)
+                if item_chunk.empty:
+                    continue
             for feature in FEATURE_MAP[int(itemid)]:
                 out = item_chunk[["admissionid", "hour"]].copy()
                 out[feature] = convert_value(feature, int(itemid), int(item_chunk["unitid"].iloc[0]), item_chunk["value"])
@@ -377,6 +422,29 @@ def estimate_fio2_fraction(table: pd.DataFrame) -> pd.DataFrame:
     return df.dropna(subset=["fio2"])
 
 
+def deduplicate_fio2_table(fio2_table: pd.DataFrame) -> pd.DataFrame:
+    """Deterministically resolve identical-timestamp FiO2 records by clinical source priority:
+    0: measured ventilator O2 concentration (12279), 1: set ventilator O2 concentration (12282),
+    2: other ventilator support FiO2 items, 3: non-ventilatory oxygen-flow/device estimates.
+    Remaining exact ties choose the highest (most conservative) FiO2."""
+    if fio2_table.empty:
+        return fio2_table[["admissionid", "fio2_measuredat", "fio2", "ventilatory_support"]]
+    df = fio2_table.copy()
+    itemids = pd.to_numeric(df["itemid"], errors="coerce").fillna(-1).astype(int)
+    df["_priority"] = np.select(
+        [itemids == 12279, itemids == 12282, df["ventilatory_support"].astype(bool)],
+        [0, 1, 2],
+        default=3,
+    )
+    df = df.sort_values(
+        ["admissionid", "fio2_measuredat", "_priority", "fio2", "itemid"],
+        ascending=[True, True, True, False, True],
+        kind="mergesort",
+    )
+    df = df.drop_duplicates(subset=["admissionid", "fio2_measuredat"], keep="first")
+    return df[["admissionid", "fio2_measuredat", "fio2", "ventilatory_support"]]
+
+
 def nearest_fio2_for_pao2(pao2: pd.DataFrame, fio2: pd.DataFrame) -> pd.DataFrame:
     if pao2.empty or fio2.empty:
         return pd.DataFrame(columns=[*pao2.columns, "fio2_measuredat", "fio2", "ventilatory_support"])
@@ -475,7 +543,7 @@ def build_official_respiration_features(db_root: Path, cohort: pd.DataFrame, chu
     fio2_table = fio2_table.merge(o2_devices, on=["admissionid", "measuredat"], how="left")
     fio2_table = estimate_fio2_fraction(fio2_table)
     fio2_table = fio2_table.rename(columns={"measuredat": "fio2_measuredat"})
-    fio2_table = fio2_table[["admissionid", "fio2_measuredat", "fio2", "ventilatory_support"]]
+    fio2_table = deduplicate_fio2_table(fio2_table)
 
     pao2 = numerics[numerics["itemid"].isin(PO2_ITEMIDS)].copy()
     pao2["pao2"] = pd.to_numeric(pao2["value"], errors="coerce")
@@ -558,7 +626,8 @@ def build_hourly_dataset(
         ).max(axis=1, skipna=True)
         grid = grid.drop(columns=["pao2fio2_official", "fio2_official", "ventilatory_support_official"], errors="ignore")
 
-    grid["pao2fio2"] = grid["pao2fio2"].fillna(grid["po2"] / (grid["fio2"] / 100.0))
+    fallback_pf = grid["po2"].where(grid["po2"] >= 50) / (grid["fio2"] / 100.0)
+    grid["pao2fio2"] = grid["pao2fio2"].fillna(fallback_pf).clip(lower=0.0, upper=1000.0)
     features = grid.rename(columns={"admissionid": "stay_id", "orig_urineoutput": "urine_output", "orig_vent": "mech_vent"}).copy()
     features["orig_urineoutput"] = features["urine_output"]
     features["orig_vent"] = features["mech_vent"]

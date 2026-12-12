@@ -33,7 +33,7 @@ Counts follow the registered modules in the research implementations, including 
 | `models/` | TOQ-Net, neural comparisons, ablations and the SOFA-trend regression |
 | `training/` | Masked objective, validation selection and fixed-run training |
 | `evaluation/` | Prediction, patient resampling, clinical metrics, baseline characteristics and attention |
-| `tests/` | Dependency-free endpoint checks and a synthetic CPU model test |
+| `tests/` | Endpoint, censoring, data-cleaning regression tests and a synthetic CPU model test |
 
 ## Access to the data
 
@@ -82,7 +82,7 @@ python data_preparation/amsterdam_reference/sepsis3_amsterdamumcdb.py --data_fil
 python -m data_preparation.prepare amsterdam --db-root data/amsterdam --work private/amsterdam --sepsis3 private/amsterdam/episodes/sepsis3.csv --stats private/mimic/mimic_stats.npz --output private/amsterdam.npz
 ```
 
-The study cohort sizes for comparison are 21,414 MIMIC stays, 27,790 eICU stays and 3,716 Amsterdam stays. The fixed MIMIC split (seed 11) has 14,989 training, 2,141 tuning and 4,284 held-out evaluation patients. Each patient contributes one selected stay. The packet keys `val` and `test` designate the tuning and held-out evaluation groups respectively. Check local counts before comparing outcome tables.
+The study cohort sizes for comparison are 21,414 MIMIC stays, 26,998 eICU stays and 3,716 Amsterdam stays. The fixed MIMIC split (seed 11) has 14,989 training, 2,141 tuning and 4,284 held-out evaluation patients. Each patient contributes one selected stay. The packet keys `val` and `test` designate the tuning and held-out evaluation groups respectively. Check local counts before comparing outcome tables.
 
 **2. Fit each model and horizon independently.** The fixed neural run uses seed 101 and AdamW with learning rate 0.001, zero weight decay, a batch size of 32, up to 80 epochs and patience 7. Selection uses tuning macro AUPRC. The regression selects regularization independently by organ on the same tuning group.
 

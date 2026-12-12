@@ -23,7 +23,7 @@ ITEMID_MAP = {
     "gcs_eye": [220739],
 
     # --- Blood Gas (Aggregation: MEAN) ---
-    "ph": [50820, 50831, 223835],
+    "ph": [50820],
     "po2": [50821, 220224],
     "pco2": [50818, 220235],
     "pao2fio2": [],
@@ -48,6 +48,7 @@ ITEMID_MAP = {
     "sodium": [50983, 50824],
     "potassium": [50971, 50822],
     "chloride": [50902, 50806],
+    "calcium": [50893],
     "bicarbonate": [50882],
 
     # --- Vasopressors (Aggregation: MAX RATE) ---
@@ -59,12 +60,12 @@ ITEMID_MAP = {
     "rate_vaso": [222315],
 
     # --- Fluids (Aggregation: SUM) ---
-    "urine_output": [226559],
+    "urine_output": [226559, 226560, 226561, 226567],
 
     # --- Ventilation (Aggregation: MAX) ---
     "mech_vent": [223849, 223848, 220339],
     "fio2": [223835],
-    "peep": [220339, 224687],
+    "peep": [220339],
 }
 
 MIN_FEATURES = {
@@ -116,6 +117,7 @@ MEAN_FEATURES = {
     "sodium",
     "potassium",
     "chloride",
+    "calcium",
     "pco2",
 }
 SUM_FEATURES = {"urine_output"}
@@ -132,9 +134,9 @@ DERIVED_FEATURES = {"gcs_total", "pao2fio2"}
 RANGE_LIMITS = {
     # --- Vitals ---
     "hr": (0, 300),
-    "sbp": (0, 400),
-    "dbp": (0, 300),
-    "map": (0, 300),
+    "sbp": (1, 400),
+    "dbp": (1, 300),
+    "map": (1, 300),
     "rr": (0, 100),
     "spo2": (0, 100),
     "temp": (20, 45),
@@ -152,6 +154,7 @@ RANGE_LIMITS = {
     "sodium": (100, 180),
     "potassium": (0, 15),
     "chloride": (50, 150),
+    "calcium": (0, 30),
     "bicarbonate": (0, 60),
     "glucose": (0, 2000),
     "creatinine": (0, 20),
@@ -306,22 +309,6 @@ def _process_chunk(
     chunk = chunk.explode("feature")
     chunk = chunk.dropna(subset=["feature"])
 
-    for feature in chunk["feature"].unique():
-        feature_mask = chunk["feature"] == feature
-        chunk.loc[feature_mask, value_col] = _clean_value(feature, chunk.loc[feature_mask, value_col])
-
-    chunk = chunk.dropna(subset=[value_col])
-    if chunk.empty:
-        return
-
-    for feature in chunk["feature"].unique():
-        feature_mask = chunk["feature"] == feature
-        chunk.loc[feature_mask, value_col] = _clean_value(feature, chunk.loc[feature_mask, value_col])
-
-    chunk = chunk.dropna(subset=[value_col])
-    if chunk.empty:
-        return
-
     if "temp" in chunk["feature"].values:
         temp_mask = chunk["feature"] == "temp"
         chunk.loc[temp_mask, value_col] = _apply_temp_conversion(chunk.loc[temp_mask, value_col])
@@ -385,6 +372,36 @@ def _process_chunk(
 
 def _read_chunks(file_path: str, usecols: List[str], chunksize: int) -> Iterable[pd.DataFrame]:
     return pd.read_csv(file_path, usecols=usecols, chunksize=chunksize)
+
+
+ARTERIAL_SPECIMEN_ITEMID = 52033
+ARTERIAL_BG_LAB_ITEMIDS = {50821, 50818}
+
+
+def _collect_arterial_specimen_ids(labevents_path: str, chunksize: int) -> set:
+    arterial_ids: set = set()
+    for chunk in _read_chunks(
+        labevents_path,
+        usecols=["specimen_id", "itemid", "value"],
+        chunksize=chunksize,
+    ):
+        spec = chunk[chunk["itemid"] == ARTERIAL_SPECIMEN_ITEMID]
+        if spec.empty:
+            continue
+        is_art = spec["value"].astype(str).str.strip().str.upper() == "ART."
+        arterial_ids.update(spec.loc[is_art, "specimen_id"].dropna().astype("int64").tolist())
+    return arterial_ids
+
+
+def _filter_arterial_po2_labs(chunk: pd.DataFrame, arterial_specimen_ids: set) -> pd.DataFrame:
+    if chunk.empty or "specimen_id" not in chunk.columns:
+        return chunk
+    bg_mask = chunk["itemid"].isin(ARTERIAL_BG_LAB_ITEMIDS)
+    if not bg_mask.any():
+        return chunk
+    spec_ids = pd.to_numeric(chunk["specimen_id"], errors="coerce")
+    keep = (~bg_mask) | spec_ids.isin(arterial_specimen_ids)
+    return chunk.loc[keep].copy()
 
 
 def _attach_stay_id_for_labs(
@@ -588,6 +605,7 @@ def main() -> None:
         "sodium",
         "potassium",
         "chloride",
+        "calcium",
         "bicarbonate",
     ]
     inputevent_features = [
@@ -635,12 +653,17 @@ def main() -> None:
             )
 
     if os.path.isfile(labevents_path):
+        print(f"Collecting arterial blood-gas specimen IDs from {labevents_path}")
+        arterial_specimen_ids = _collect_arterial_specimen_ids(labevents_path, args.chunksize)
         print(f"Reading labevents from {labevents_path}")
         for chunk in _read_chunks(
             labevents_path,
-            usecols=["subject_id", "hadm_id", "itemid", "charttime", "valuenum"],
+            usecols=["subject_id", "hadm_id", "specimen_id", "itemid", "charttime", "valuenum"],
             chunksize=args.chunksize,
         ):
+            chunk = _filter_arterial_po2_labs(chunk, arterial_specimen_ids)
+            if chunk.empty:
+                continue
             labs_chunk = _attach_stay_id_for_labs(chunk, icu_df, time_col="charttime")
             if labs_chunk.empty:
                 continue
@@ -751,6 +774,7 @@ def main() -> None:
         "sodium",
         "potassium",
         "chloride",
+        "calcium",
         "bicarbonate",
         "rate_norepi",
         "rate_epi",
