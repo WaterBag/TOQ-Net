@@ -52,7 +52,7 @@ FEATURE_MAP: dict[int, list[str]] = {
     11893: ["inr"], 11894: ["inr"],
     6800: ["alt"], 11978: ["alt"],
     6806: ["ast"], 11990: ["ast"],
-    9945: ["bilirubin_total"], 6812: ["bilirubin_total"],
+    9945: ["bilirubin_total"], 6813: ["bilirubin_total"],
     8794: ["orig_urineoutput"], 8796: ["orig_urineoutput"], 8798: ["orig_urineoutput"],
     8800: ["orig_urineoutput"], 8803: ["orig_urineoutput"], 10743: ["orig_urineoutput"], 10745: ["orig_urineoutput"],
     19921: ["orig_urineoutput"], 19922: ["orig_urineoutput"],
@@ -74,6 +74,7 @@ RANGE_LIMITS = {
     "lactate": (0, 30), "bilirubin_total": (0, 60), "aniongap": (0, 100), "calcium": (0, 20),
     "alt": (0, 5000), "ast": (0, 5000), "wbc": (0, 200), "platelet": (0, 2000),
     "hemoglobin": (0, 30), "hematocrit": (0, 100), "pt": (0, 200), "ptt": (0, 200), "inr": (0, 20),
+    "orig_urineoutput": (0, np.inf),
 }
 
 GCS_COMPONENT_ITEMS = {
@@ -89,12 +90,12 @@ GCS_COMPONENT_ITEMS = {
     16634: ("motor", lambda valueid: valueid - 6),
     19636: ("motor", lambda valueid: valueid - 6),
     19639: ("motor", lambda valueid: valueid - 12),
-    6735: ("verbal", lambda valueid: 6 - valueid if valueid != 8 else 1),
-    13066: ("verbal", lambda valueid: valueid),
-    14482: ("verbal", lambda valueid: valueid - 5),
-    16640: ("verbal", lambda valueid: valueid - 5),
-    19637: ("verbal", lambda valueid: valueid - 9),
-    19640: ("verbal", lambda valueid: valueid - 15),
+    6735: ("verbal", lambda valueid: max(1, 6 - valueid) if valueid != 8 else 1),
+    13066: ("verbal", lambda valueid: max(1, valueid)),
+    14482: ("verbal", lambda valueid: max(1, valueid - 5)),
+    16640: ("verbal", lambda valueid: max(1, valueid - 5)),
+    19637: ("verbal", lambda valueid: max(1, valueid - 9)),
+    19640: ("verbal", lambda valueid: max(1, valueid - 15)),
 }
 
 DRUG_FEATURES = {
@@ -118,6 +119,13 @@ SEPSIS_RE = re.compile(
 
 def rel_hour_ms(series: pd.Series) -> pd.Series:
     return np.floor(series.astype("float64") / MS_PER_HOUR).astype("Int64")
+
+
+def cohort_admittedat_map(cohort: pd.DataFrame) -> dict[int, float]:
+    if "admittedat" not in cohort.columns:
+        return {int(aid): 0.0 for aid in cohort["admissionid"].astype(int)}
+    admitted = pd.to_numeric(cohort["admittedat"], errors="coerce").fillna(0.0).astype("float64")
+    return dict(zip(cohort["admissionid"].astype(int), admitted))
 
 
 def parse_midpoint(text: object) -> float:
@@ -243,14 +251,16 @@ def build_cohort(
 
 def build_numeric_features(db_root: Path, cohort: pd.DataFrame, chunk_size: int) -> dict[str, pd.DataFrame]:
     admission_ids = set(cohort["admissionid"].astype(int))
+    admitted_map = cohort_admittedat_map(cohort)
     selected_itemids = set(FEATURE_MAP)
     frames: dict[str, list[pd.DataFrame]] = {name: [] for name in set(sum(FEATURE_MAP.values(), []))}
     usecols = ["admissionid", "itemid", "value", "unitid", "measuredat"]
     for chunk in pd.read_csv(db_root / "data" / "numericitems.csv", encoding="latin1", usecols=usecols, chunksize=chunk_size):
-        chunk = chunk[chunk["admissionid"].isin(admission_ids) & chunk["itemid"].isin(selected_itemids)]
+        chunk = chunk[chunk["admissionid"].isin(admission_ids) & chunk["itemid"].isin(selected_itemids)].copy()
         if chunk.empty:
             continue
-        chunk["hour"] = rel_hour_ms(chunk["measuredat"])
+        admittedat = chunk["admissionid"].astype(int).map(admitted_map).astype("float64")
+        chunk["hour"] = rel_hour_ms(pd.to_numeric(chunk["measuredat"], errors="coerce") - admittedat)
         chunk = chunk[(chunk["hour"] >= 0) & (chunk["hour"] < HOURS)].copy()
         if chunk.empty:
             continue
@@ -264,14 +274,16 @@ def build_numeric_features(db_root: Path, cohort: pd.DataFrame, chunk_size: int)
 
 def build_gcs(db_root: Path, cohort: pd.DataFrame, chunk_size: int) -> pd.DataFrame:
     admission_ids = set(cohort["admissionid"].astype(int))
+    admitted_map = cohort_admittedat_map(cohort)
     itemids = set(GCS_COMPONENT_ITEMS)
     parts = []
     usecols = ["admissionid", "itemid", "valueid", "measuredat"]
     for chunk in pd.read_csv(db_root / "data" / "listitems.csv", encoding="latin1", usecols=usecols, chunksize=chunk_size):
-        chunk = chunk[chunk["admissionid"].isin(admission_ids) & chunk["itemid"].isin(itemids)]
+        chunk = chunk[chunk["admissionid"].isin(admission_ids) & chunk["itemid"].isin(itemids)].copy()
         if chunk.empty:
             continue
-        chunk["hour"] = rel_hour_ms(chunk["measuredat"])
+        admittedat = chunk["admissionid"].astype(int).map(admitted_map).astype("float64")
+        chunk["hour"] = rel_hour_ms(pd.to_numeric(chunk["measuredat"], errors="coerce") - admittedat)
         chunk = chunk[(chunk["hour"] >= 0) & (chunk["hour"] < HOURS)].copy()
         if chunk.empty:
             continue
@@ -288,20 +300,33 @@ def build_gcs(db_root: Path, cohort: pd.DataFrame, chunk_size: int) -> pd.DataFr
     return wide[["admissionid", "hour", "gcs"]].dropna()
 
 
-def add_interval_feature(grid: pd.DataFrame, intervals: pd.DataFrame, feature: str) -> None:
+def add_interval_feature(
+    grid: pd.DataFrame,
+    intervals: pd.DataFrame,
+    feature: str,
+    admitted_map: dict[int, float] | None = None,
+) -> None:
     if intervals.empty:
         grid[feature] = grid.get(feature, np.nan)
         return
     values = grid.set_index(["admissionid", "hour"])[feature] if feature in grid.columns else pd.Series(dtype=float)
     update = {}
     for row in intervals.itertuples(index=False):
-        start_hour = max(0, int(np.floor(row.start / MS_PER_HOUR)))
-        stop_hour = min(HOURS - 1, int(np.floor(max(row.stop - 1, row.start) / MS_PER_HOUR)))
+        aid = int(row.admissionid)
+        offset = admitted_map.get(aid, 0.0) if admitted_map is not None else 0.0
+        rel_start = float(row.start) - offset
+        rel_stop = float(row.stop) - offset
+        if not (np.isfinite(rel_start) and np.isfinite(rel_stop)):
+            continue
+        if rel_stop <= 0 or rel_start >= HOURS * MS_PER_HOUR:
+            continue
+        start_hour = max(0, int(np.floor(rel_start / MS_PER_HOUR)))
+        stop_hour = min(HOURS - 1, int(np.floor(max(rel_stop - 1, rel_start) / MS_PER_HOUR)))
         for hour in range(start_hour, stop_hour + 1):
-            update[(int(row.admissionid), hour)] = 1.0
+            update[(aid, hour)] = 1.0
     if update:
         update_series = pd.Series(update, dtype=float)
-        values = pd.concat([values, update_series]).groupby(level=[0, 1]).max()
+        values = update_series if values.empty else pd.concat([values, update_series]).groupby(level=[0, 1]).max()
         grid[feature] = grid.set_index(["admissionid", "hour"]).index.map(values).astype(float)
 
 
@@ -398,6 +423,7 @@ def nearest_fio2_for_pao2(pao2: pd.DataFrame, fio2: pd.DataFrame) -> pd.DataFram
 
 def build_official_respiration_features(db_root: Path, cohort: pd.DataFrame, chunk_size: int, out_dir: Path) -> pd.DataFrame:
     admission_ids = set(cohort["admissionid"].astype(int))
+    admitted_map = cohort_admittedat_map(cohort)
     oxygen_itemids = O2_FLOW_ITEMIDS | FIO2_SUPPORT_ITEMIDS | PO2_ITEMIDS
     usecols = ["admissionid", "itemid", "value", "unitid", "measuredat"]
     parts = []
@@ -405,7 +431,8 @@ def build_official_respiration_features(db_root: Path, cohort: pd.DataFrame, chu
         chunk = chunk[chunk["admissionid"].isin(admission_ids) & chunk["itemid"].isin(oxygen_itemids)].copy()
         if chunk.empty:
             continue
-        chunk["measuredat"] = pd.to_numeric(chunk["measuredat"], errors="coerce")
+        admittedat = chunk["admissionid"].astype(int).map(admitted_map).astype("float64")
+        chunk["measuredat"] = pd.to_numeric(chunk["measuredat"], errors="coerce") - admittedat
         chunk = chunk[(chunk["measuredat"] >= -(30 * 60 * 1000)) & (chunk["measuredat"] < HOURS * MS_PER_HOUR)]
         if not chunk.empty:
             parts.append(chunk)
@@ -421,6 +448,8 @@ def build_official_respiration_features(db_root: Path, cohort: pd.DataFrame, chu
     for chunk in pd.read_csv(db_root / "data" / "listitems.csv", encoding="latin1", usecols=list_usecols, chunksize=chunk_size):
         chunk = chunk[chunk["admissionid"].isin(admission_ids) & (chunk["itemid"] == O2_DEVICE_ITEMID)].copy()
         if not chunk.empty:
+            admittedat = chunk["admissionid"].astype(int).map(admitted_map).astype("float64")
+            chunk["measuredat"] = pd.to_numeric(chunk["measuredat"], errors="coerce") - admittedat
             list_parts.append(chunk[["admissionid", "measuredat", "valueid", "value"]])
     o2_devices = pd.concat(list_parts, ignore_index=True) if list_parts else pd.DataFrame(columns=["admissionid", "measuredat", "valueid", "value"])
     o2_devices = o2_devices.rename(columns={"value": "O2_device"})
@@ -432,6 +461,8 @@ def build_official_respiration_features(db_root: Path, cohort: pd.DataFrame, chu
         for chunk in pd.read_csv(source_path, encoding="latin1", usecols=text_usecols, chunksize=chunk_size):
             chunk = chunk[chunk["admissionid"].isin(admission_ids) & (chunk["itemid"] == SPECIMEN_SOURCE_ITEMID)].copy()
             if not chunk.empty:
+                admittedat = chunk["admissionid"].astype(int).map(admitted_map).astype("float64")
+                chunk["measuredat"] = pd.to_numeric(chunk["measuredat"], errors="coerce") - admittedat
                 source_parts.append(chunk[["admissionid", "measuredat", "value"]])
         specimen = pd.concat(source_parts, ignore_index=True) if source_parts else pd.DataFrame(columns=["admissionid", "measuredat", "value"])
     else:
@@ -497,10 +528,11 @@ def build_hourly_dataset(
             continue
         grid = grid.drop(columns=[feature], errors="ignore").merge(df, on=["admissionid", "hour"], how="left")
 
+    admitted_map = cohort_admittedat_map(cohort)
     process = pd.read_csv(db_root / "data" / "processitems.csv", encoding="latin1")
     process = process[process["admissionid"].isin(set(cohort["admissionid"].astype(int)))]
     vent = process[(process["itemid"] == 9328) | process["item"].astype(str).str.contains("Beadem", case=False, na=False)]
-    add_interval_feature(grid, vent[["admissionid", "start", "stop"]], "orig_vent")
+    add_interval_feature(grid, vent[["admissionid", "start", "stop"]], "orig_vent", admitted_map)
 
     drug_usecols = ["admissionid", "itemid", "start", "stop"]
     for chunk in pd.read_csv(db_root / "data" / "drugitems.csv", encoding="latin1", usecols=drug_usecols, chunksize=chunk_size):
@@ -508,7 +540,7 @@ def build_hourly_dataset(
         if chunk.empty:
             continue
         for itemid, sub in chunk.groupby("itemid"):
-            add_interval_feature(grid, sub[["admissionid", "start", "stop"]], DRUG_FEATURES[int(itemid)])
+            add_interval_feature(grid, sub[["admissionid", "start", "stop"]], DRUG_FEATURES[int(itemid)], admitted_map)
 
     respiration = build_official_respiration_features(db_root, cohort, chunk_size, out_dir)
     if not respiration.empty:

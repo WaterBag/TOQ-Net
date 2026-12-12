@@ -403,13 +403,14 @@ def build_vasopressors(con: duckdb.DuckDBPyConnection, db_root: Path) -> dict[st
     if rows.empty:
         return out
     name = rows["drugname"].astype(str).str.lower()
-    for pat, feature in [
-        ("dobutamine", "orig_dobutamine"),
-        ("dopamine", "orig_dopamine"),
-        ("epinephrine|epinepherine", "orig_epinephrine"),
-        ("norepinephrine", "orig_norepinephrine"),
+    is_norepi = name.str.contains("norepinephrine", regex=False, na=False)
+    for feature, match_mask in [
+        ("orig_dobutamine", name.str.contains("dobutamine", regex=False, na=False)),
+        ("orig_dopamine", name.str.contains("dopamine", regex=False, na=False)),
+        ("orig_epinephrine", name.str.contains("epinephrine|epinepherine", regex=True, na=False) & ~is_norepi),
+        ("orig_norepinephrine", is_norepi),
     ]:
-        sub = rows[name.str.contains(pat, regex=True, na=False)].copy()
+        sub = rows[match_mask].copy()
         sub[feature] = 1.0
         out[feature] = clean_feature_frame(sub[["stay_id", "hour", feature]], feature)
     return out

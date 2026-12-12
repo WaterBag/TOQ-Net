@@ -33,6 +33,25 @@ class PointTask(unittest.TestCase):
         with self.assertRaises(ValueError):
             endpoints(0)
 
+    def test_amsterdam_bugfix_invariants(self):
+        import pandas as pd
+        from data_preparation import amsterdam as am
+
+        self.assertEqual(am.FEATURE_MAP.get(6813), ["bilirubin_total"])
+        self.assertNotIn(6812, am.FEATURE_MAP)
+        self.assertEqual(am.RANGE_LIMITS.get("orig_urineoutput")[0], 0)
+        # Intubated GCS verbal codes must never drop below 1
+        self.assertEqual(am.GCS_COMPONENT_ITEMS[19637][1](9), 1)
+        self.assertEqual(am.GCS_COMPONENT_ITEMS[19640][1](15), 1)
+        # Interval alignment must subtract admittedat
+        grid = pd.DataFrame({"admissionid": [1, 1, 1], "hour": [0, 1, 2]})
+        admitted = {1: 100 * am.MS_PER_HOUR}
+        intervals = pd.DataFrame({"admissionid": [1], "start": [101 * am.MS_PER_HOUR], "stop": [102 * am.MS_PER_HOUR]})
+        am.add_interval_feature(grid, intervals, "orig_vent", admitted)
+        self.assertTrue(pd.isna(grid.loc[0, "orig_vent"]))
+        self.assertEqual(grid.loc[1, "orig_vent"], 1.0)
+        self.assertTrue(pd.isna(grid.loc[2, "orig_vent"]))
+
 
 if __name__ == "__main__":
     unittest.main()

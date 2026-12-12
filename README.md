@@ -1,6 +1,6 @@
 # TOQ-Net
 
-**Feature trajectory-aware organ queries for dynamic prediction of multi-organ deterioration in ICU patients with sepsis.** This repository contains the research code for the IEEE JBHI manuscript. Given 38 hourly measurements and their observation masks, TOQ-Net predicts a separate risk for each of six SOFA components. Organ order throughout is respiration, coagulation, liver, cardiovascular, central nervous system and renal.
+**TOQ-Net: Trajectory-Aware Organ Query Network for Dynamic Multi-Organ Deterioration Prediction in ICU Patients With Sepsis.** This repository contains the research code for the IEEE JBHI manuscript. Given 38 hourly measurements and their observation masks, TOQ-Net predicts a separate risk for each of six SOFA components. Organ order throughout is respiration, coagulation, liver, cardiovascular, central nervous system and renal.
 
 ## Prediction task
 
@@ -132,16 +132,13 @@ Each subsample draws 80% of patients (rounded down) without replacement, 1,000 t
 
 ## Citation
 
-Replace the placeholder bibliographic fields with the final publication record.
+If you use this codebase, please cite the accompanying manuscript:
 
 ```bibtex
-@article{toqnet,
-  author  = {{TOQ-Net authors}},
-  title   = {{TOQ-Net}: Feature Trajectory-Aware Organ Queries for Dynamic
-             Multi-Organ Deterioration Prediction in ICU Patients with Sepsis},
-  journal = {IEEE Journal of Biomedical and Health Informatics},
-  year    = {YEAR},
-  doi     = {DOI}
+@unpublished{zhou_toqnet,
+  author = {Zhou, Zhanyue and Huang, Haofan and Li, Leyan and Lin, Shengying and Zeng, Junjie and Xie, Linyan and Liu, Yong and Yu, Xiaxia},
+  title  = {{TOQ-Net}: Trajectory-Aware Organ Query Network for Dynamic Multi-Organ Deterioration Prediction in {ICU} Patients With Sepsis},
+  note   = {Manuscript submitted to IEEE Journal of Biomedical and Health Informatics}
 }
 ```
 
