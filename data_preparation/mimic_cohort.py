@@ -15,7 +15,7 @@ def _resolve_dir(base_path: str, candidates: list[str]) -> str:
     return os.path.join(base_path, candidates[0])
 
 def main():
-    parser = argparse.ArgumentParser(description="选择 Sepsis-3 人群 stay_id")
+    parser = argparse.ArgumentParser(description="Select Sepsis-3 cohort stay_id")
     parser.add_argument("--base-path", default=DEFAULT_BASE_PATH)
     parser.add_argument("--sepsis-file", default="sepsis3.csv")
     parser.add_argument("--output", default="final_cohort.csv")
@@ -42,7 +42,7 @@ def main():
 
     print(f"sepsis3='t': {len(cohort)}")
     if len(cohort) == 0:
-        print("sepsis3='t' 筛完是 0，去看下 sepsis3.csv")
+        print("No rows matched sepsis3='t'; please inspect sepsis3.csv")
         raise ValueError("No eligible sepsis episodes")
 
     cohort = cohort.merge(df_icu, on=['subject_id', 'stay_id'], how='inner')
