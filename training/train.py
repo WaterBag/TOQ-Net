@@ -3,16 +3,9 @@ import argparse
 from pathlib import Path
 import joblib
 import numpy as np
-import torch
 from data_preparation.targets import HORIZONS, point_targets
-from models.network import OrganModel, PARAMETERS
-from models.sofa_trend import organ_observation_mask, build_sofa_trend_features, train_logistic_models
-from .objective import _fd_loss, _binary_auprc
-
-
-def trend_inputs(z,h):
-    observed,_=organ_observation_mask(z["mask"],list(z["features"]))
-    return build_sofa_trend_features(z["sofa"],observed,list(range(1,73-h)))
+from models import PARAMETERS
+from models.sofa_trend import trend_inputs, train_logistic_models
 
 
 def main():
@@ -21,7 +14,7 @@ def main():
     p.add_argument("--output",type=Path,required=True)
     p.add_argument("--model",choices=[*PARAMETERS,"sofa_lr"],default="toq")
     p.add_argument("--horizon",type=int,choices=HORIZONS,default=4)
-    p.add_argument("--device",default="cuda" if torch.cuda.is_available() else "cpu")
+    p.add_argument("--device",help="Neural training device (default: CUDA if available, else CPU)")
     a=p.parse_args()
     a.output.parent.mkdir(parents=True,exist_ok=True)
     with np.load(a.packet) as z:
@@ -29,9 +22,16 @@ def main():
         targets,valid=point_targets(z["sofa"],z["followup"],a.horizon)
         splits={k:z[k] for k in ("train","val","test")}
         if a.model=="sofa_lr":
+            if a.output.suffix != ".joblib":
+                p.error("Use a .joblib output for sofa_lr so prediction can identify the checkpoint")
             fitted,_,_=train_logistic_models(trend_inputs(z,a.horizon),targets,valid,splits,[.01,.1,1,10])
             joblib.dump(dict(model=a.model,horizon=a.horizon,estimators=fitted),a.output)
             return
+        import torch
+        from models.network import OrganModel
+        from .objective import _fd_loss, _binary_auprc
+
+        a.device = a.device or ("cuda" if torch.cuda.is_available() else "cpu")
         x=torch.from_numpy(z["value"]); m=torch.from_numpy(z["mask"]).float()
     y=torch.from_numpy(targets); valid=torch.from_numpy(valid)
     train=torch.from_numpy(splits["train"]); val=torch.from_numpy(splits["val"])

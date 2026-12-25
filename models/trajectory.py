@@ -110,18 +110,16 @@ class DenseDualAxisICUEncoder(nn.Module):
         self.time_pool = TokenAttentionPool(d_model)
 
         self.trajectory_gru = nn.GRU(d_model, d_model, batch_first=True)
-        if disable_feature_transformer:
-            self.feature_transformer = nn.Identity()
-        else:
-            feature_layer = nn.TransformerEncoderLayer(
-                d_model=d_model,
-                nhead=n_heads,
-                dim_feedforward=d_model * 4,
-                dropout=dropout,
-                batch_first=True,
-                norm_first=True,
-            )
-            self.feature_transformer = nn.TransformerEncoder(feature_layer, num_layers=n_layers)
+        # The ablation bypasses these layers at runtime, preserving initialization order.
+        feature_layer = nn.TransformerEncoderLayer(
+            d_model=d_model,
+            nhead=n_heads,
+            dim_feedforward=d_model * 4,
+            dropout=dropout,
+            batch_first=True,
+            norm_first=True,
+        )
+        self.feature_transformer = nn.TransformerEncoder(feature_layer, num_layers=n_layers)
         self.feature_pool = TokenAttentionPool(d_model)
 
         self.fusion = nn.Sequential(

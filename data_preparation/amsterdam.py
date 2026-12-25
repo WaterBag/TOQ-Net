@@ -1,25 +1,16 @@
+"""AmsterdamUMCdb measurement and registration streams on the ICU admission clock."""
 from __future__ import annotations
 
-import json
-import re
 from pathlib import Path
 
+import duckdb
 import numpy as np
 import pandas as pd
 
+from . import ORIG38
 
-ORIG38 = [
-    "hr", "sbp", "dbp", "map", "rr", "spo2", "temp", "gcs",
-    "ph", "po2", "pco2", "pao2fio2", "lactate", "wbc", "hemoglobin", "hematocrit",
-    "platelet", "bun", "creatinine", "sodium", "potassium", "chloride", "calcium",
-    "aniongap", "bicarbonate", "glucose", "pt", "ptt", "inr", "alt", "ast",
-    "bilirubin_total", "orig_dobutamine", "orig_dopamine", "orig_epinephrine",
-    "orig_norepinephrine", "orig_urineoutput", "orig_vent",
-]
-
-ORGAN_NAMES = ["respiration", "coagulation", "liver", "cardiovascular", "cns", "renal"]
-HOURS = 72
 MS_PER_HOUR = 60 * 60 * 1000
+H = MS_PER_HOUR
 
 FEATURE_MAP: dict[int, list[str]] = {
     6640: ["hr"], 13075: ["hr"],
@@ -110,21 +101,8 @@ PO2_ITEMIDS = {7433, 9996, 21214}
 O2_DEVICE_ITEMID = 8189
 SPECIMEN_SOURCE_ITEMID = 11646
 
-SEPSIS_RE = re.compile(
-    r"sepsis|septic|infect|infectie|pneumoni|pneumonie|abscess|abces|peritonitis|cholangitis|meningitis|endocarditis",
-    re.IGNORECASE,
-)
-
-
-def rel_hour_ms(series: pd.Series) -> pd.Series:
-    return np.floor(series.astype("float64") / MS_PER_HOUR).astype("Int64")
-
-
-def cohort_admittedat_map(cohort: pd.DataFrame) -> dict[int, float]:
-    if "admittedat" not in cohort.columns:
-        return {int(aid): 0.0 for aid in cohort["admissionid"].astype(int)}
-    admitted = pd.to_numeric(cohort["admittedat"], errors="coerce").fillna(0.0).astype("float64")
-    return dict(zip(cohort["admissionid"].astype(int), admitted))
+URINE = tuple(item for item, names in FEATURE_MAP.items() if names == ["orig_urineoutput"])
+VENT = (9328, 10740, 9671, 12634, 12635)
 
 
 def parse_midpoint(text: object) -> float:
@@ -162,217 +140,255 @@ def convert_value(feature: str, itemid: int, unitid: int, value: pd.Series) -> p
     return pd.Series(out, index=value.index)
 
 
-def combine_feature_frames(frames: list[pd.DataFrame], feature: str) -> pd.DataFrame:
-    if not frames:
-        return pd.DataFrame(columns=["admissionid", "hour", feature])
-    df = pd.concat(frames, ignore_index=True)
-    low, high = RANGE_LIMITS.get(feature, (-np.inf, np.inf))
-    df = df[(df[feature] >= low) & (df[feature] <= high)]
-    agg = AGG.get(feature, "mean")
-    grouped = df.groupby(["admissionid", "hour"], as_index=False)[feature].agg(agg)
-    return grouped
-
-
-def build_cohort(
-    db_root: Path,
-    out_dir: Path,
-    chunk_size: int,
-    cohort_mode: str = "sepsis_like_text",
-    sepsis3_csv: Path | None = None,
-) -> pd.DataFrame:
-    admissions = pd.read_csv(db_root / "data" / "admissions.csv", encoding="latin1")
-    admissions = admissions[admissions["location"].astype(str).str.contains("IC", na=False)].copy()
-    admissions["age_mid"] = admissions["agegroup"].apply(parse_midpoint)
-    admissions = admissions[admissions["age_mid"] >= 18]
-    before_los = len(admissions)
-    admissions = admissions[pd.to_numeric(admissions["lengthofstay"], errors="coerce") >= 48].copy()
-    if cohort_mode == "sepsis3":
-        if sepsis3_csv is None or not sepsis3_csv.exists():
-            raise FileNotFoundError(f"--cohort-mode sepsis3 requires --sepsis3-csv, got {sepsis3_csv}")
-        sepsis3 = pd.read_csv(sepsis3_csv)
-        if "sepsis_episode" not in sepsis3.columns:
-            raise KeyError(f"{sepsis3_csv} does not contain sepsis_episode")
-        sepsis3_ids = set(sepsis3.loc[sepsis3["sepsis_episode"].astype(bool), "admissionid"].astype(int))
-        cohort = admissions[admissions["admissionid"].astype(int).isin(sepsis3_ids)].copy()
-        cohort = cohort.sort_values(["patientid", "admittedat", "admissionid"]).groupby("patientid", as_index=False).head(1)
-        cohort = cohort.sort_values("admissionid")
-        out_dir.mkdir(parents=True, exist_ok=True)
-        cohort.to_csv(out_dir / "amsterdam_external_cohort.csv", index=False)
-        pd.DataFrame({"admissionid": sorted(sepsis3_ids)}).to_csv(out_dir / "amsterdam_sepsis3_episode_admissionids.csv", index=False)
-        summary = {
-            "cohort_mode": "sepsis3",
-            "candidate_before_los_filter": int(before_los),
-            "candidate_after_ic_age_los_filter": int(len(admissions)),
-            "sepsis3_episode_admissions_before_filters": int(len(sepsis3_ids)),
-            "sepsis3_admissions_after_filters_first_patient": int(len(cohort)),
-            "definition": "AmsterdamUMCdb Sepsis-3 episode admission with MIMIC-style ICU/adult/LOS/first-patient filters",
-            "sepsis3_csv": str(sepsis3_csv),
-        }
-        (out_dir / "amsterdam_cohort_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
-        return cohort
-
-    admissions = admissions.sort_values(["patientid", "admittedat", "admissionid"]).groupby("patientid", as_index=False).head(1)
-    candidate_ids = set(admissions["admissionid"].astype(int))
-
-    matches = []
-    usecols = ["admissionid", "itemid", "item", "value"]
-    for chunk in pd.read_csv(db_root / "data" / "listitems.csv", encoding="latin1", usecols=usecols, chunksize=chunk_size):
-        chunk = chunk[chunk["admissionid"].isin(candidate_ids)]
-        if chunk.empty:
-            continue
-        text = chunk["item"].astype(str) + " " + chunk["value"].astype(str)
-        hit = chunk[text.str.contains(SEPSIS_RE, na=False)]
-        if not hit.empty:
-            matches.append(hit[["admissionid", "itemid", "item", "value"]].copy())
-
-    if matches:
-        match_df = pd.concat(matches, ignore_index=True).drop_duplicates()
-        sepsis_ids = set(match_df["admissionid"].astype(int))
-    else:
-        match_df = pd.DataFrame(columns=["admissionid", "itemid", "item", "value"])
-        sepsis_ids = set()
-
-    cohort = admissions[admissions["admissionid"].isin(sepsis_ids)].copy()
-    cohort = cohort.sort_values("admissionid")
-    out_dir.mkdir(parents=True, exist_ok=True)
-    cohort.to_csv(out_dir / "amsterdam_external_cohort.csv", index=False)
-    match_df.to_csv(out_dir / "amsterdam_sepsis_like_diagnosis_matches.csv", index=False)
-    summary = {
-        "cohort_mode": "sepsis_like_text",
-        "candidate_after_ic_age_first_stay": int(len(admissions)),
-        "candidate_before_los_filter": int(before_los),
-        "sepsis_like_admissions": int(len(cohort)),
-        "definition": "location contains IC, adult agegroup, lengthofstay >= 48 hours, first ICU admission per patient, admission diagnosis/list item text matches sepsis-like regex",
-    }
-    (out_dir / "amsterdam_cohort_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+def build_cohort(root: Path, sepsis3: Path) -> pd.DataFrame:
+    admissions = pd.read_csv(root / "admissions.csv", encoding="latin1")
+    episodes = pd.read_csv(sepsis3, usecols=["admissionid", "sepsis_episode"],
+                           dtype={"sepsis_episode": "boolean"})
+    eligible = episodes.loc[episodes.sepsis_episode, "admissionid"]
+    # Use recorded integer length of stay for entry, exact elapsed hours for follow-up.
+    selected = admissions.loc[
+        admissions.location.str.contains("IC", na=False)
+        & admissions.agegroup.map(parse_midpoint).ge(18)
+        & admissions.lengthofstay.ge(48)
+        & admissions.admissionid.isin(eligible)
+    ]
+    if selected.empty:
+        raise ValueError("Amsterdam external cohort is empty.")
+    first = selected.sort_values(["patientid", "admittedat", "admissionid"]).drop_duplicates("patientid")
+    cohort = first[["admissionid", "admittedat", "dischargedat"]].sort_values("admissionid").copy()
+    cohort["pos"] = np.arange(len(cohort), dtype=np.int32)
     return cohort
 
 
-def load_specimen_sources(db_root: Path, cohort: pd.DataFrame, chunk_size: int) -> pd.DataFrame:
-    admission_ids = set(cohort["admissionid"].astype(int))
-    admitted_map = cohort_admittedat_map(cohort)
-    source_path = db_root / "data" / "freetextitems.csv"
-    if not source_path.exists():
-        return pd.DataFrame(columns=["admissionid", "measuredat", "specimen_source"])
-    source_parts = []
-    for chunk in pd.read_csv(
-        source_path,
-        encoding="latin1",
-        usecols=["admissionid", "itemid", "value", "measuredat"],
-        chunksize=chunk_size,
-    ):
-        chunk = chunk[chunk["admissionid"].isin(admission_ids) & (chunk["itemid"] == SPECIMEN_SOURCE_ITEMID)].copy()
-        if not chunk.empty:
-            admittedat = chunk["admissionid"].astype(int).map(admitted_map).astype("float64")
-            chunk["measuredat"] = pd.to_numeric(chunk["measuredat"], errors="coerce") - admittedat
-            source_parts.append(chunk[["admissionid", "measuredat", "value"]])
-    specimen = (
-        pd.concat(source_parts, ignore_index=True)
-        if source_parts
-        else pd.DataFrame(columns=["admissionid", "measuredat", "value"])
-    )
-    return specimen.rename(columns={"value": "specimen_source"})
+def chart_rows(path, cohort, items, field, chunk_size):
+    offsets = cohort.set_index("admissionid").admittedat
+    columns = ["admissionid", "measuredat", "registeredat", "itemid", field]
+    rows = []
+    for frame in pd.read_csv(path, encoding="latin1", usecols=columns, chunksize=chunk_size):
+        frame = frame.loc[frame.admissionid.isin(offsets.index) & frame.itemid.isin(items)].copy()
+        for col in ("measuredat", "registeredat"):
+            frame[col] = pd.to_numeric(frame[col], errors="coerce") - frame.admissionid.map(offsets)
+        rows.append(frame.loc[frame.measuredat.between(-H // 2, 72 * H - 1)])
+    return pd.concat(rows, ignore_index=True)
 
 
-def filter_arterial_po2(df: pd.DataFrame, specimen: pd.DataFrame) -> pd.DataFrame:
-    if df.empty or specimen.empty:
-        return df
-    merged = df.merge(specimen, on=["admissionid", "measuredat"], how="left")
-    arterial = merged["specimen_source"].isna() | merged["specimen_source"].astype(str).str.contains("art", case=False, na=False)
-    return merged.loc[arterial, df.columns].copy()
+def input_table(path):
+    # DuckDB's SQL reader supports the legacy Latin-1 export.
+    filename = path.as_posix().replace("'", "''")
+    return f"""read_csv('{filename}', header=true, delim=',', encoding='latin-1',
+                        all_varchar=true, strict_mode=false, ignore_errors=true)"""
 
 
-def build_numeric_features(
-    db_root: Path,
-    cohort: pd.DataFrame,
-    chunk_size: int,
-    specimen: pd.DataFrame | None = None,
-) -> dict[str, pd.DataFrame]:
-    admission_ids = set(cohort["admissionid"].astype(int))
-    admitted_map = cohort_admittedat_map(cohort)
-    selected_itemids = set(FEATURE_MAP)
-    if specimen is None:
-        specimen = load_specimen_sources(db_root, cohort, chunk_size)
-    frames: dict[str, list[pd.DataFrame]] = {name: [] for name in set(sum(FEATURE_MAP.values(), []))}
-    usecols = ["admissionid", "itemid", "value", "unitid", "measuredat"]
-    for chunk in pd.read_csv(db_root / "data" / "numericitems.csv", encoding="latin1", usecols=usecols, chunksize=chunk_size):
-        chunk = chunk[chunk["admissionid"].isin(admission_ids) & chunk["itemid"].isin(selected_itemids)].copy()
-        if chunk.empty:
+def sources(con, root, cohort, chunk_size):
+    con.register("cohort", cohort)
+    con.register("chart", chart_rows(root / "listitems.csv", cohort, set(GCS_COMPONENT_ITEMS)
+                                     | {O2_DEVICE_ITEMID}, "valueid", chunk_size))
+    con.register("specimen", chart_rows(root / "freetextitems.csv", cohort, {SPECIMEN_SOURCE_ITEMID},
+                                        "value", chunk_size))
+    # Include half an hour of pre-admission oxygen measurements.
+    items = tuple(sorted(set(FEATURE_MAP) | O2_FLOW_ITEMIDS | FIO2_SUPPORT_ITEMIDS))
+    con.execute(f"""
+        CREATE TEMP TABLE num AS
+        WITH measured AS (
+            SELECT pos, try_cast(itemid AS INTEGER) AS itemid,
+                   try_cast(value AS DOUBLE) AS val_num, try_cast(unitid AS INTEGER) AS unitid,
+                   try_cast(measuredat AS BIGINT) - admittedat AS tm,
+                   try_cast(registeredat AS BIGINT) - admittedat AS registered_ms,
+                   try_cast(updatedat AS BIGINT) - admittedat AS updated_ms
+            FROM {input_table(root / "numericitems.csv")} n JOIN cohort c ON try_cast(n.admissionid AS BIGINT) = c.admissionid
+            WHERE try_cast(itemid AS INTEGER) IN {items}
+        )
+        SELECT pos, itemid, val_num, unitid, tm,
+               CASE WHEN registered_ms IS NOT NULL OR updated_ms IS NOT NULL
+                    THEN greatest(tm, coalesce(registered_ms, updated_ms)) END AS av
+        FROM measured WHERE tm >= {-H // 2} AND tm < {72 * H} AND val_num IS NOT NULL
+    """)
+    con.execute("""
+        CREATE TEMP VIEW blood AS
+        SELECT pos, measuredat::BIGINT AS tm, value::VARCHAR AS source, registeredat::BIGINT AS stamp
+        FROM specimen JOIN cohort USING (admissionid)
+    """)
+    urine = con.execute(f"""
+        SELECT pos, tm/{H}.0 AS t, av/{H}.0 AS available, val_num AS vol
+        FROM num WHERE itemid IN {URINE} AND tm >= 0 AND val_num >= 0 AND unitid = 6
+        ORDER BY pos, t, available, vol
+    """).df()
+    process = con.execute(f"""
+        SELECT pos, n.itemid::INTEGER AS itemid, n.start::BIGINT - admittedat AS a,
+               n.stop::BIGINT - admittedat AS b
+        FROM {input_table(root / "processitems.csv")} n JOIN cohort c ON n.admissionid::BIGINT = c.admissionid
+        WHERE n.itemid::INTEGER IN {VENT} AND a < {72 * H} AND b >= 0 AND b > a
+    """).df()
+    drugs = con.execute(f"""
+        SELECT pos, n.itemid::INTEGER AS itemid, n.start::BIGINT - admittedat AS a,
+               n.stop::BIGINT - admittedat AS b, rate::DOUBLE AS rate, rateunit,
+               ordercategoryid::INTEGER AS cat, action
+        FROM {input_table(root / "drugitems.csv")} n JOIN cohort c ON n.admissionid::BIGINT = c.admissionid
+        WHERE n.itemid::INTEGER IN {tuple(DRUG_FEATURES)} AND a < {72 * H} AND b >= 0
+    """).df()
+    return urine, process, drugs
+
+
+def grid(n, frame, column, how):
+    values = frame.groupby(["pos", "hour"], sort=False)[column].agg(how)
+    out = np.full((n, 72), np.nan)
+    i, j = values.index.get_level_values(0), values.index.get_level_values(1)
+    keep = (j >= 0) & (j < 72)
+    out[i[keep].astype(int), j[keep].astype(int)] = values.to_numpy()[keep]
+    return out
+
+
+def numeric_features(con, raw, x):
+    for feature in sorted({names[0] for names in FEATURE_MAP.values()} - {"fio2", "orig_urineoutput"}):
+        items = tuple(i for i, names in FEATURE_MAP.items() if feature in names)
+        if feature == "po2":
+            select = "CASE WHEN num.av IS NOT NULL THEN greatest(num.av, stamp) END AS av"
+            join = "LEFT JOIN blood USING (pos, tm)"
+            condition = "AND (source IS NULL OR lower(source) LIKE '%art%')"
+        else:
+            select, join, condition = "av", "", ""
+        events = con.execute(f"""
+            SELECT pos, itemid, tm, {select}, val_num
+            FROM num {join}
+            WHERE itemid IN {items} AND tm >= 0 {condition}
+        """).df()
+        if events.empty:
             continue
-        admittedat = chunk["admissionid"].astype(int).map(admitted_map).astype("float64")
-        chunk["measuredat"] = pd.to_numeric(chunk["measuredat"], errors="coerce") - admittedat
-        chunk["hour"] = rel_hour_ms(chunk["measuredat"])
-        chunk = chunk[(chunk["hour"] >= 0) & (chunk["hour"] < HOURS)].copy()
-        if chunk.empty:
-            continue
-        for itemid, item_chunk in chunk.groupby("itemid"):
-            if int(itemid) in PO2_ITEMIDS:
-                item_chunk = filter_arterial_po2(item_chunk, specimen)
-                if item_chunk.empty:
-                    continue
-            for feature in FEATURE_MAP[int(itemid)]:
-                out = item_chunk[["admissionid", "hour"]].copy()
-                out[feature] = convert_value(feature, int(itemid), int(item_chunk["unitid"].iloc[0]), item_chunk["value"])
-                frames[feature].append(out)
-    return {feature: combine_feature_frames(parts, feature) for feature, parts in frames.items()}
+        for item, group in events.groupby("itemid"):
+            events.loc[group.index, "val_num"] = convert_value(feature, item, 0, group.val_num)
+        events = events.loc[events.val_num.between(*RANGE_LIMITS[feature])].copy()
+        index = ORIG38.index(feature)
+        # The common packet builder substitutes the measurement-hour platelet channel.
+        for clock, tensor in (("tm", raw), ("av", x)):
+            events["hour"] = events[clock] // H
+            tensor[:, :, index] = grid(len(raw), events, "val_num", AGG[feature])
 
 
-def build_gcs(db_root: Path, cohort: pd.DataFrame, chunk_size: int) -> pd.DataFrame:
-    admission_ids = set(cohort["admissionid"].astype(int))
-    admitted_map = cohort_admittedat_map(cohort)
-    itemids = set(GCS_COMPONENT_ITEMS)
-    parts = []
-    usecols = ["admissionid", "itemid", "valueid", "measuredat"]
-    for chunk in pd.read_csv(db_root / "data" / "listitems.csv", encoding="latin1", usecols=usecols, chunksize=chunk_size):
-        chunk = chunk[chunk["admissionid"].isin(admission_ids) & chunk["itemid"].isin(itemids)].copy()
-        if chunk.empty:
-            continue
-        admittedat = chunk["admissionid"].astype(int).map(admitted_map).astype("float64")
-        chunk["hour"] = rel_hour_ms(pd.to_numeric(chunk["measuredat"], errors="coerce") - admittedat)
-        chunk = chunk[(chunk["hour"] >= 0) & (chunk["hour"] < HOURS)].copy()
-        if chunk.empty:
-            continue
-        for itemid, item_chunk in chunk.groupby("itemid"):
-            comp, func = GCS_COMPONENT_ITEMS[int(itemid)]
-            out = item_chunk[["admissionid", "hour"]].copy()
-            out[comp] = item_chunk["valueid"].apply(func).astype(float)
-            parts.append(out)
-    if not parts:
-        return pd.DataFrame(columns=["admissionid", "hour", "gcs"])
-    df = pd.concat(parts, ignore_index=True)
-    wide = df.groupby(["admissionid", "hour"], as_index=False).agg({"eye": "max", "motor": "max", "verbal": "max"})
-    wide["gcs"] = wide[["eye", "motor", "verbal"]].sum(axis=1, min_count=3)
-    return wide[["admissionid", "hour", "gcs"]].dropna()
+def forward(values, default):
+    return pd.DataFrame(values).ffill(axis=1).fillna(default).to_numpy()
 
 
-def add_interval_feature(
-    grid: pd.DataFrame,
-    intervals: pd.DataFrame,
-    feature: str,
-    admitted_map: dict[int, float] | None = None,
-) -> None:
-    if intervals.empty:
-        grid[feature] = grid.get(feature, np.nan)
-        return
-    values = grid.set_index(["admissionid", "hour"])[feature] if feature in grid.columns else pd.Series(dtype=float)
-    update = {}
-    for row in intervals.itertuples(index=False):
-        aid = int(row.admissionid)
-        offset = admitted_map.get(aid, 0.0) if admitted_map is not None else 0.0
-        rel_start = float(row.start) - offset
-        rel_stop = float(row.stop) - offset
-        if not (np.isfinite(rel_start) and np.isfinite(rel_stop)):
-            continue
-        if rel_stop <= 0 or rel_start >= HOURS * MS_PER_HOUR:
-            continue
-        start_hour = max(0, int(np.floor(rel_start / MS_PER_HOUR)))
-        stop_hour = min(HOURS - 1, int(np.floor(max(rel_stop - 1, rel_start) / MS_PER_HOUR)))
-        for hour in range(start_hour, stop_hour + 1):
-            update[(aid, hour)] = 1.0
-    if update:
-        update_series = pd.Series(update, dtype=float)
-        values = update_series if values.empty else pd.concat([values, update_series]).groupby(level=[0, 1]).max()
-        grid[feature] = grid.set_index(["admissionid", "hour"]).index.map(values).astype(float)
+def interval_endpoint(intervals, n):
+    """Endpoint t is exposed exactly when start < t <= stop."""
+    start = np.clip(intervals.a.to_numpy(dtype=np.int64) // H, 0, 72)
+    stop = np.clip(intervals.b.to_numpy(dtype=np.int64) // H, 0, 72)
+    delta = np.zeros((n, 73), np.int32)
+    np.add.at(delta, (intervals.pos, start), 1)
+    np.add.at(delta, (intervals.pos, stop), -1)
+    return delta[:, :72].cumsum(1) > 0
+
+
+def airway_at(intervals, pos, tm):
+    """Return [start, stop) membership and segment for actual sample times.
+
+    A segment changes even after a brief intervening extubation and restart.
+    Overlapping or touching records form the same episode.
+    """
+    rows = intervals.sort_values(["pos", "a", "b"]).copy()
+    rows["end"] = rows.groupby("pos").b.cummax()
+    previous = rows.groupby("pos").end.shift()
+    new = previous.isna() | (rows.a > previous)
+    episodes = rows.groupby(new.cumsum(), sort=False).agg(pos=("pos", "first"), a=("a", "min"), b=("b", "max"))
+    # Give each stay a disjoint time range for a single sorted lookup.
+    clock = (np.asarray(pos, dtype=np.int64) + 1) * 80 * H + np.asarray(tm, dtype=np.int64)
+    ref = (episodes.pos.to_numpy(dtype=np.int64) + 1) * 80 * H
+    starts = ref + np.clip(episodes.a.to_numpy(), -H, 72 * H)
+    stops = ref + np.clip(episodes.b.to_numpy(), -H, 72 * H)
+    assert ((np.asarray(tm) >= 0) & (np.asarray(tm) < 72 * H)).all()
+    entered = np.searchsorted(starts, clock, side="right")
+    left = np.searchsorted(stops, clock, side="right")
+    return entered > left, entered + left
+
+
+def drug_rule(drugs):
+    return drugs.loc[drugs.cat.eq(65) & drugs.rate.gt(0.1) & ~drugs.action.eq("Flush")
+                     & (drugs.b > drugs.a)]
+
+
+def cardiovascular(drugs, raw, x):
+    active = drug_rule(drugs)
+    if not active.rateunit.eq("ml/uur").all():
+        raise ValueError("Expected Amsterdam infusion rates in mL/h (ml/uur)")
+    for item, feature in DRUG_FEATURES.items():
+        on = interval_endpoint(active.loc[active.itemid == item], len(raw))
+        j = ORIG38.index(feature)
+        raw[:, :, j] = x[:, :, j] = np.where(on, 1., np.nan)
+    pressure = forward(raw[:, :, 3], 80)
+    high = (raw[:, :, 34:36] > 0).any(axis=2)
+    low = (raw[:, :, 32:34] > 0).any(axis=2)
+    return np.select([high, low, pressure < 70], [3, 2, 1], default=0).astype(np.int8)
+
+
+def gcs_events(con, process):
+    events = con.execute(f"""
+        SELECT pos,itemid,valueid,measuredat::BIGINT AS tm,
+               greatest(measuredat,registeredat)::BIGINT AS av
+        FROM chart JOIN cohort USING (admissionid)
+        WHERE itemid IN {tuple(GCS_COMPONENT_ITEMS)} AND measuredat>=0
+        """).df()
+    if events.empty:
+        return events
+    pieces = []
+    for k, rows in events.groupby("itemid"):
+        comp, convert = GCS_COMPONENT_ITEMS[k]
+        p = rows[["pos", "tm", "av"]].copy()
+        p["comp"] = comp
+        p["score"] = rows.valueid.map(convert)
+        p["tube_chart"] = rows.valueid.eq({6735: 8, 19637: 9, 19640: 15}.get(k, -1))
+        pieces.append(p)
+    parts = pd.concat(pieces, ignore_index=True)
+    airway = process[process.itemid.isin([9328, 12634, 12635])]
+    parts["airway"], parts["episode"] = airway_at(airway, parts.pos, parts.tm)
+    assert parts.av.notna().all() and (parts.av >= parts.tm).all()
+    return parts
+
+
+def assessments(con, parts, clock):
+    assert clock in ("av", "tm")
+    con.register("parts", parts)
+    # Each new GCS component can anchor an assessment. A previous component is
+    # eligible only at the immediately preceding assessment, <6 h old,
+    # and from the same airway state. Do not chain imputed components.
+    return con.execute(f"""
+        WITH anchors AS (
+          SELECT DISTINCT pos,tm,episode,{clock}//{H} AS h
+          FROM parts WHERE {clock} < {72*H}
+        ), known AS (
+          SELECT a.pos,a.tm,a.h,p.tm AS recorded,
+              bool_or(p.airway OR p.tube_chart) AS intub,
+              max(p.score) FILTER (WHERE comp='eye') AS e,
+              max(p.score) FILTER (WHERE comp='motor') AS m,
+              max(p.score) FILTER (WHERE comp='verbal') AS v
+          FROM anchors a JOIN parts p ON p.pos=a.pos AND p.episode=a.episode
+             AND p.tm<=a.tm AND p.tm>a.tm-{6*H} AND p.{clock}<(a.h+1)*{H}
+          GROUP BY 1,2,3,4
+        ), tagged AS (
+          SELECT *,bool_or(intub AND recorded=tm) OVER (PARTITION BY pos,tm,h) AS intub_now,
+                 row_number() OVER (PARTITION BY pos,tm,h ORDER BY recorded DESC) AS distance_rank
+          FROM known
+        ), components AS (
+          SELECT pos,tm,h AS hour,intub_now,
+               arg_max(e,recorded) AS eye,arg_max(m,recorded) AS motor,
+               CASE WHEN intub_now THEN 5 ELSE arg_max(v,recorded) END AS verbal,
+               bool_or(recorded=tm AND e IS NOT NULL AND m IS NOT NULL
+                       AND (intub_now OR v IS NOT NULL)) AS complete_at_anchor
+          FROM tagged WHERE intub=intub_now AND distance_rank<=2 GROUP BY 1,2,3,4
+        )
+        SELECT *,eye+motor+verbal AS gcs FROM components
+    """).df()
+
+
+def gcs(con, process, raw, x):
+    parts = gcs_events(con, process)
+    if not parts.empty:
+        for clock, tensor in (("tm", raw), ("av", x)):
+            ready = assessments(con, parts, clock).dropna(subset=["gcs"])
+            if not ready.gcs.between(3, 15).all():
+                raise ValueError("Amsterdam GCS outside 3 to 15")
+            tensor[:, :, 7] = grid(len(raw), ready, "gcs", "min")
+    scores = forward(raw[:, :, 7], 15)
+    return np.select([scores < 6, scores < 10, scores < 13, scores < 15],
+                     [4, 3, 2, 1], default=0).astype(np.int8)
 
 
 def estimate_fio2_fraction(table: pd.DataFrame) -> pd.DataFrame:
@@ -422,255 +438,100 @@ def estimate_fio2_fraction(table: pd.DataFrame) -> pd.DataFrame:
     return df.dropna(subset=["fio2"])
 
 
-def deduplicate_fio2_table(fio2_table: pd.DataFrame) -> pd.DataFrame:
-    """Deterministically resolve identical-timestamp FiO2 records by clinical source priority:
-    0: measured ventilator O2 concentration (12279), 1: set ventilator O2 concentration (12282),
-    2: other ventilator support FiO2 items, 3: non-ventilatory oxygen-flow/device estimates.
-    Remaining exact ties choose the highest (most conservative) FiO2."""
-    if fio2_table.empty:
-        return fio2_table[["admissionid", "fio2_measuredat", "fio2", "ventilatory_support"]]
-    df = fio2_table.copy()
-    itemids = pd.to_numeric(df["itemid"], errors="coerce").fillna(-1).astype(int)
-    df["_priority"] = np.select(
-        [itemids == 12279, itemids == 12282, df["ventilatory_support"].astype(bool)],
-        [0, 1, 2],
-        default=3,
-    )
-    df = df.sort_values(
-        ["admissionid", "fio2_measuredat", "_priority", "fio2", "itemid"],
-        ascending=[True, True, True, False, True],
-        kind="mergesort",
-    )
-    df = df.drop_duplicates(subset=["admissionid", "fio2_measuredat"], keep="first")
-    return df[["admissionid", "fio2_measuredat", "fio2", "ventilatory_support"]]
+def oxygen_sources(con):
+    support_ids = tuple(sorted(FIO2_SUPPORT_ITEMIDS - {20656}))
+    devices = con.execute(f"""
+        SELECT pos, measuredat::BIGINT AS tm, valueid, registeredat::BIGINT AS device_entered
+        FROM chart JOIN cohort USING (admissionid)
+        WHERE itemid = {O2_DEVICE_ITEMID}
+    """).df()
+    flow = con.execute(f"""
+        SELECT pos, tm, av, itemid, val_num AS value
+        FROM num WHERE itemid IN {tuple(O2_FLOW_ITEMIDS)} AND val_num > 0
+    """).df()
+    flow = estimate_fio2_fraction(flow.merge(devices, on=["pos", "tm"], how="left"))
+    flow["av"] = np.fmax(flow.av.to_numpy(dtype=float, na_value=np.nan),
+                         flow.device_entered.to_numpy(dtype=float, na_value=np.nan))
+    flow = flow.dropna(subset=["av"])
+    flow["av"] = flow.av.astype(np.int64)
+    con.register("estimated", flow[["pos", "tm", "av", "fio2", "itemid"]])
+    con.execute(f"""
+        CREATE TEMP TABLE fi AS
+        SELECT pos, tm, av, itemid, fio2,
+            CASE WHEN itemid=12279 THEN 0 WHEN itemid=12282 THEN 1 ELSE 2 END AS priority
+        FROM (SELECT pos, tm, av, itemid, IF(val_num > 1, val_num / 100, val_num) AS fio2
+              FROM num WHERE itemid IN {support_ids} AND val_num > 0)
+        WHERE fio2 BETWEEN 0.20 AND 1 AND av IS NOT NULL
+        UNION ALL SELECT pos, tm, av, itemid, fio2, 3 FROM estimated
+    """)
+    con.execute(f"""
+        CREATE TEMP TABLE pa AS
+        WITH gases AS (
+          SELECT pos, tm, greatest(av, stamp) AS av,
+                 IF(unitid = 152, val_num * 7.50061683, val_num) AS po2
+          FROM num LEFT JOIN blood USING (pos, tm)
+          WHERE itemid IN {tuple(PO2_ITEMIDS)} AND tm >= 0 AND num.av IS NOT NULL
+            AND (source IS NULL OR lower(source) LIKE '%art%')
+        ) SELECT row_number() OVER () AS gas, pos, tm, av, po2
+          FROM gases WHERE po2 >= 50
+    """)
 
 
-def nearest_fio2_for_pao2(pao2: pd.DataFrame, fio2: pd.DataFrame) -> pd.DataFrame:
-    if pao2.empty or fio2.empty:
-        return pd.DataFrame(columns=[*pao2.columns, "fio2_measuredat", "fio2", "ventilatory_support"])
-
-    rows = []
-    fio2_by_admission = {int(k): v.sort_values("fio2_measuredat") for k, v in fio2.groupby("admissionid", sort=False)}
-    for admissionid, po2_group in pao2.groupby("admissionid", sort=False):
-        f = fio2_by_admission.get(int(admissionid))
-        if f is None or f.empty:
-            continue
-        p = po2_group.sort_values("measuredat").copy()
-        f = f.drop(columns=["admissionid"], errors="ignore")
-        f["ventilatory_support"] = f["ventilatory_support"].astype(object)
-        prev_match = pd.merge_asof(
-            p,
-            f,
-            left_on="measuredat",
-            right_on="fio2_measuredat",
-            direction="backward",
-            tolerance=MS_PER_HOUR,
+def pairs(con, online, limit=72):
+    # For inputs, select the first hour with a visible pair. Within that hour
+    # choose the nearest FiO2 at or before the gas, then apply source priority.
+    order = "ready_hour, " if online else ""
+    cutoff = f"AND f.av<{limit*H} AND p.av<{limit*H}" if online else ""
+    return con.execute(f"""
+        WITH candidates AS (
+          SELECT p.gas,p.pos,p.tm,f.tm AS ft,p.av AS gas_av,f.av AS fi_av,
+                 greatest(p.av,f.av)::BIGINT//{H} AS ready_hour,
+                 p.po2/f.fio2 AS pf,f.priority,f.fio2,f.itemid
+          FROM (SELECT * FROM pa WHERE tm<{limit*H}) p
+          JOIN fi f ON p.pos=f.pos AND f.tm BETWEEN p.tm-{H} AND p.tm {cutoff}
         )
-        next_match = pd.merge_asof(
-            p,
-            f,
-            left_on="measuredat",
-            right_on="fio2_measuredat",
-            direction="forward",
-            tolerance=15 * 60 * 1000,
-        )
-        prev_diff = (prev_match["fio2_measuredat"] - prev_match["measuredat"]).abs()
-        bin_end = (np.floor(next_match["measuredat"] / MS_PER_HOUR) + 1) * MS_PER_HOUR
-        next_match.loc[next_match["fio2_measuredat"] >= bin_end, "fio2"] = np.nan
-        next_diff = (next_match["fio2_measuredat"] - next_match["measuredat"]).abs()
-        use_next = next_match["fio2"].notna() & (prev_match["fio2"].isna() | (next_diff < prev_diff))
-        chosen = prev_match.copy()
-        for col in ["fio2_measuredat", "fio2", "ventilatory_support"]:
-            chosen.loc[use_next, col] = next_match.loc[use_next, col]
-        rows.append(chosen[chosen["fio2"].notna()])
-
-    if not rows:
-        return pd.DataFrame(columns=[*pao2.columns, "fio2_measuredat", "fio2", "ventilatory_support"])
-    return pd.concat(rows, ignore_index=True)
+        SELECT gas,pos,tm,ft,gas_av,fi_av,ready_hour,least(1000.0,pf) AS pf
+        FROM candidates
+        QUALIFY row_number() OVER (
+            PARTITION BY gas ORDER BY {order}ft DESC,priority,fio2 DESC,itemid,fi_av
+        )=1""").df()
 
 
-def build_official_respiration_features(db_root: Path, cohort: pd.DataFrame, chunk_size: int, out_dir: Path) -> pd.DataFrame:
-    admission_ids = set(cohort["admissionid"].astype(int))
-    admitted_map = cohort_admittedat_map(cohort)
-    oxygen_itemids = O2_FLOW_ITEMIDS | FIO2_SUPPORT_ITEMIDS | PO2_ITEMIDS
-    usecols = ["admissionid", "itemid", "value", "unitid", "measuredat"]
-    parts = []
-    for chunk in pd.read_csv(db_root / "data" / "numericitems.csv", encoding="latin1", usecols=usecols, chunksize=chunk_size):
-        chunk = chunk[chunk["admissionid"].isin(admission_ids) & chunk["itemid"].isin(oxygen_itemids)].copy()
-        if chunk.empty:
-            continue
-        admittedat = chunk["admissionid"].astype(int).map(admitted_map).astype("float64")
-        chunk["measuredat"] = pd.to_numeric(chunk["measuredat"], errors="coerce") - admittedat
-        chunk = chunk[(chunk["measuredat"] >= -(30 * 60 * 1000)) & (chunk["measuredat"] < HOURS * MS_PER_HOUR)]
-        if not chunk.empty:
-            parts.append(chunk)
-
-    if not parts:
-        return pd.DataFrame(columns=["admissionid", "hour", "pao2fio2_official", "fio2_official", "ventilatory_support_official"])
-
-    numerics = pd.concat(parts, ignore_index=True)
-    numerics["itemid"] = numerics["itemid"].astype(int)
-
-    list_parts = []
-    list_usecols = ["admissionid", "itemid", "valueid", "value", "measuredat"]
-    for chunk in pd.read_csv(db_root / "data" / "listitems.csv", encoding="latin1", usecols=list_usecols, chunksize=chunk_size):
-        chunk = chunk[chunk["admissionid"].isin(admission_ids) & (chunk["itemid"] == O2_DEVICE_ITEMID)].copy()
-        if not chunk.empty:
-            admittedat = chunk["admissionid"].astype(int).map(admitted_map).astype("float64")
-            chunk["measuredat"] = pd.to_numeric(chunk["measuredat"], errors="coerce") - admittedat
-            list_parts.append(chunk[["admissionid", "measuredat", "valueid", "value"]])
-    o2_devices = pd.concat(list_parts, ignore_index=True) if list_parts else pd.DataFrame(columns=["admissionid", "measuredat", "valueid", "value"])
-    o2_devices = o2_devices.rename(columns={"value": "O2_device"})
-
-    source_path = db_root / "data" / "freetextitems.csv"
-    if source_path.exists():
-        source_parts = []
-        text_usecols = ["admissionid", "itemid", "value", "measuredat"]
-        for chunk in pd.read_csv(source_path, encoding="latin1", usecols=text_usecols, chunksize=chunk_size):
-            chunk = chunk[chunk["admissionid"].isin(admission_ids) & (chunk["itemid"] == SPECIMEN_SOURCE_ITEMID)].copy()
-            if not chunk.empty:
-                admittedat = chunk["admissionid"].astype(int).map(admitted_map).astype("float64")
-                chunk["measuredat"] = pd.to_numeric(chunk["measuredat"], errors="coerce") - admittedat
-                source_parts.append(chunk[["admissionid", "measuredat", "value"]])
-        specimen = pd.concat(source_parts, ignore_index=True) if source_parts else pd.DataFrame(columns=["admissionid", "measuredat", "value"])
-    else:
-        specimen = pd.DataFrame(columns=["admissionid", "measuredat", "value"])
-    specimen = specimen.rename(columns={"value": "specimen_source"})
-
-    fio2_table = numerics[numerics["itemid"].isin(O2_FLOW_ITEMIDS | FIO2_SUPPORT_ITEMIDS)].copy()
-    fio2_table["value"] = pd.to_numeric(fio2_table["value"], errors="coerce")
-    fio2_table = fio2_table[fio2_table["value"] > 0]
-    fio2_table = fio2_table.merge(o2_devices, on=["admissionid", "measuredat"], how="left")
-    fio2_table = estimate_fio2_fraction(fio2_table)
-    fio2_table = fio2_table.rename(columns={"measuredat": "fio2_measuredat"})
-    fio2_table = deduplicate_fio2_table(fio2_table)
-
-    pao2 = numerics[numerics["itemid"].isin(PO2_ITEMIDS)].copy()
-    pao2["pao2"] = pd.to_numeric(pao2["value"], errors="coerce")
-    pao2.loc[pao2["unitid"].astype(int) == 152, "pao2"] *= 7.50061683
-    pao2 = pao2.merge(specimen, on=["admissionid", "measuredat"], how="left")
-    arterial = pao2["specimen_source"].isna() | pao2["specimen_source"].astype(str).str.contains("art", case=False, na=False)
-    pao2 = pao2[arterial & (pao2["pao2"] >= 50)].copy()
-    pao2 = pao2[["admissionid", "measuredat", "pao2", "specimen_source"]]
-
-    oxygenation = nearest_fio2_for_pao2(pao2, fio2_table)
-    if oxygenation.empty:
-        return pd.DataFrame(columns=["admissionid", "hour", "pao2fio2_official", "fio2_official", "ventilatory_support_official"])
-
-    oxygenation["pao2fio2_official"] = oxygenation["pao2"] / oxygenation["fio2"]
-    oxygenation["fio2_official"] = oxygenation["fio2"] * 100.0
-    oxygenation["ventilatory_support_official"] = oxygenation["ventilatory_support"].astype(float)
-    oxygenation["hour"] = rel_hour_ms(oxygenation["measuredat"])
-    oxygenation = oxygenation[(oxygenation["hour"] >= 0) & (oxygenation["hour"] < HOURS)].copy()
-    hourly = oxygenation.groupby(["admissionid", "hour"], as_index=False).agg(
-        pao2fio2_official=("pao2fio2_official", "min"),
-        fio2_official=("fio2_official", "max"),
-        ventilatory_support_official=("ventilatory_support_official", "max"),
-    )
-    oxygenation.to_csv(out_dir / "amsterdam_official_respiration_oxygenation_events.csv", index=False)
-    hourly.to_csv(out_dir / "amsterdam_official_respiration_hourly.csv", index=False)
-    return hourly
+def respiratory(con, process, raw, x):
+    oxygen_sources(con)
+    invasive = process.loc[process.itemid == 9328]
+    support = interval_endpoint(invasive, len(raw))
+    raw[:, :, 37] = x[:, :, 37] = np.where(support, 1., np.nan)
+    clinical = pairs(con, False)
+    visible = pairs(con, True)
+    clinical["hour"] = clinical.tm // H
+    visible["hour"] = visible.ready_hour
+    # Grade each gas using support at that sample time before taking the worst grade.
+    active, _ = airway_at(invasive, clinical.pos, clinical.tm)
+    pf = clinical.pf
+    clinical["grade"] = np.select([(pf < 100) & active, (pf < 200) & active, pf < 300, pf < 400],
+                                  [4, 3, 2, 1], default=0)
+    raw[:, :, 11] = grid(len(raw), clinical, "pf", "min")
+    x[:, :, 11] = grid(len(raw), visible, "pf", "min")
+    return forward(grid(len(raw), clinical, "grade", "max"), 0).astype(np.int8)
 
 
-def build_hourly_dataset(
-    db_root: Path,
-    out_dir: Path,
-    chunk_size: int,
-    cohort_mode: str = "sepsis_like_text",
-    sepsis3_csv: Path | None = None,
-) -> tuple[pd.DataFrame, pd.DataFrame]:
-    cohort = build_cohort(db_root, out_dir, chunk_size, cohort_mode, sepsis3_csv)
-    if cohort.empty:
-        raise ValueError("Amsterdam external cohort is empty.")
-    grid = pd.MultiIndex.from_product(
-        [cohort["admissionid"].astype(int).tolist(), list(range(HOURS))],
-        names=["admissionid", "hour"],
-    ).to_frame(index=False)
-    for col in ORIG38 + ["fio2"]:
-        grid[col] = np.nan
-
-    numeric = build_numeric_features(db_root, cohort, chunk_size)
-    numeric["gcs"] = build_gcs(db_root, cohort, chunk_size)
-    for feature, df in numeric.items():
-        if df.empty:
-            continue
-        grid = grid.drop(columns=[feature], errors="ignore").merge(df, on=["admissionid", "hour"], how="left")
-
-    admitted_map = cohort_admittedat_map(cohort)
-    process = pd.read_csv(db_root / "data" / "processitems.csv", encoding="latin1")
-    process = process[process["admissionid"].isin(set(cohort["admissionid"].astype(int)))]
-    vent = process[(process["itemid"] == 9328) | process["item"].astype(str).str.contains("Beadem", case=False, na=False)]
-    add_interval_feature(grid, vent[["admissionid", "start", "stop"]], "orig_vent", admitted_map)
-
-    drug_usecols = ["admissionid", "itemid", "start", "stop"]
-    for chunk in pd.read_csv(db_root / "data" / "drugitems.csv", encoding="latin1", usecols=drug_usecols, chunksize=chunk_size):
-        chunk = chunk[chunk["admissionid"].isin(set(cohort["admissionid"].astype(int))) & chunk["itemid"].isin(DRUG_FEATURES)]
-        if chunk.empty:
-            continue
-        for itemid, sub in chunk.groupby("itemid"):
-            add_interval_feature(grid, sub[["admissionid", "start", "stop"]], DRUG_FEATURES[int(itemid)], admitted_map)
-
-    respiration = build_official_respiration_features(db_root, cohort, chunk_size, out_dir)
-    if not respiration.empty:
-        grid = grid.merge(respiration, on=["admissionid", "hour"], how="left")
-        grid["pao2fio2"] = grid["pao2fio2_official"].combine_first(grid["pao2fio2"])
-        grid["fio2"] = grid["fio2_official"].combine_first(grid["fio2"])
-        official_vent = pd.to_numeric(grid["ventilatory_support_official"], errors="coerce")
-        official_vent = official_vent.where(official_vent > 0)
-        grid["orig_vent"] = pd.concat(
-            [
-                pd.to_numeric(grid.get("orig_vent"), errors="coerce"),
-                official_vent,
-            ],
-            axis=1,
-        ).max(axis=1, skipna=True)
-        grid = grid.drop(columns=["pao2fio2_official", "fio2_official", "ventilatory_support_official"], errors="ignore")
-
-    fallback_pf = grid["po2"].where(grid["po2"] >= 50) / (grid["fio2"] / 100.0)
-    grid["pao2fio2"] = grid["pao2fio2"].fillna(fallback_pf).clip(lower=0.0, upper=1000.0)
-    features = grid.rename(columns={"admissionid": "stay_id", "orig_urineoutput": "urine_output", "orig_vent": "mech_vent"}).copy()
-    features["orig_urineoutput"] = features["urine_output"]
-    features["orig_vent"] = features["mech_vent"]
-    for col in ORIG38 + ["urine_output", "mech_vent", "fio2"]:
-        if col not in features.columns:
-            features[col] = np.nan
-    features[["stay_id", "hour"] + ORIG38 + ["urine_output", "mech_vent", "fio2"]].to_csv(out_dir / "amsterdam_hourly_features_orig38.csv", index=False)
-    return cohort, features
-
-
-def calculate_sofa(features: pd.DataFrame, out_dir: Path) -> pd.DataFrame:
-    df = features.sort_values(["stay_id", "hour"]).copy()
-    sofa_cols = ["pao2fio2", "platelet", "bilirubin_total", "map", "gcs", "creatinine", "urine_output", "mech_vent", "orig_norepinephrine", "orig_epinephrine", "orig_dopamine", "orig_dobutamine"]
-    for col in sofa_cols:
-        df[col] = pd.to_numeric(df[col], errors="coerce")
-    df[sofa_cols] = df.groupby("stay_id", sort=False)[sofa_cols].ffill()
-    defaults = {
-        "pao2fio2": 500.0, "platelet": 250.0, "bilirubin_total": 0.6, "map": 80.0,
-        "gcs": 15.0, "creatinine": 0.8, "urine_output": 100.0, "mech_vent": 0.0,
-        "orig_norepinephrine": 0.0, "orig_epinephrine": 0.0, "orig_dopamine": 0.0, "orig_dobutamine": 0.0,
-    }
-    for col, value in defaults.items():
-        df[col] = df[col].fillna(value)
-
-    pf = df["pao2fio2"]
-    vent = df["mech_vent"].fillna(0)
-    df["sofa_resp"] = np.select([(pf < 100) & (vent > 0), (pf < 200) & (vent > 0), pf < 300, pf < 400], [4, 3, 2, 1], default=0)
-    platelet = df["platelet"]
-    df["sofa_coag"] = np.select([platelet < 20, platelet < 50, platelet < 100, platelet < 150], [4, 3, 2, 1], default=0)
-    bili = df["bilirubin_total"]
-    df["sofa_liver"] = np.select([bili > 12, bili > 6, bili > 2, bili > 1.2], [4, 3, 2, 1], default=0)
-    pressor_high = (df["orig_norepinephrine"] > 0) | (df["orig_epinephrine"] > 0)
-    pressor_low = (df["orig_dopamine"] > 0) | (df["orig_dobutamine"] > 0)
-    df["sofa_cv"] = np.select([pressor_high, pressor_low, df["map"] < 70], [3, 2, 1], default=0)
-    gcs = df["gcs"]
-    df["sofa_cns"] = np.select([gcs < 6, gcs < 10, gcs < 13, gcs < 15], [4, 3, 2, 1], default=0)
-    creat = df["creatinine"]
-    creat_score = np.select([creat > 5, creat > 3.5, creat > 2, creat > 1.2], [4, 3, 2, 1], default=0)
-    urine_24h = df.groupby("stay_id", sort=False)["urine_output"].rolling(window=24, min_periods=24).sum().reset_index(level=0, drop=True)
-    urine_score = np.select([urine_24h < 200, urine_24h < 500], [4, 3], default=0)
-    urine_score = np.where(df["hour"] < 24, 0, urine_score)
-    df["sofa_renal"] = np.maximum(creat_score, urine_score)
-    df["sofa_total"] = df[["sofa_resp", "sofa_coag", "sofa_liver", "sofa_cv", "sofa_cns", "sofa_renal"]].sum(axis=1)
-    out = df[["stay_id", "hour", "sofa_resp", "sofa_coag", "sofa_liver", "sofa_cv", "sofa_cns", "sofa_renal", "sofa_total"]]
-    out.to_csv(out_dir / "amsterdam_hourly_sofa_approx.csv", index=False)
-    return out
+def extract(args):
+    """Return both clocks and the event-level urine table for shared packet construction."""
+    root = args.db_root / "data"
+    cohort = build_cohort(root, args.sepsis3)
+    ids = cohort.admissionid.to_numpy()
+    fu = ((cohort.dischargedat - cohort.admittedat) / H).to_numpy()
+    raw = np.full((len(ids), 72, len(ORIG38)), np.nan, dtype=np.float32)
+    x = np.full_like(raw, np.nan)
+    with duckdb.connect(config={"threads": 2, "memory_limit": "3GB",
+                                "temp_directory": str(args.work / "tmp"),
+                                "preserve_insertion_order": False}) as con:
+        urine, process, drugs = sources(con, root, cohort, args.chunk_size)
+        numeric_features(con, raw, x)
+        cv = cardiovascular(drugs, raw, x)
+        cns = gcs(con, process, raw, x)
+        resp = respiratory(con, process, raw, x)
+    incomplete = np.arange(1, 73) > fu[:, None]
+    raw[incomplete] = x[incomplete] = np.nan
+    return dict(ids=ids, fu=fu, raw=raw, x=x, resp=resp, cv=cv, cns=cns, urine=urine)

@@ -6,8 +6,6 @@ import numpy as np
 import pandas as pd
 
 from .clinical import ORG, calibration, decision_curves
-from .metrics import choose_thresholds, metrics
-from .reclassification import aggregate
 
 
 def read_prediction(path):
@@ -62,6 +60,9 @@ def summary(path, columns, values, boot=None):
 
 
 def main():
+    from .metrics import choose_thresholds, metrics
+    from .reclassification import aggregate
+
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ("prediction", "validation", "reference", "out-dir"):
         parser.add_argument("--" + key, required=key != "reference", type=Path)

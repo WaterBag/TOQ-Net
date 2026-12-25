@@ -1,8 +1,6 @@
 from __future__ import annotations
 import numpy as np
-from sklearn.linear_model import LogisticRegression
-from sklearn.pipeline import make_pipeline
-from sklearn.preprocessing import StandardScaler
+
 ORGAN_NAMES = [
     "respiration",
     "coagulation",
@@ -72,6 +70,17 @@ def organ_observation_mask(
     return observation, used
 
 
+def trend_inputs(packet, horizon):
+    """Compute predictors from the separate availability-time scoring stream."""
+    if "trend_sofa" not in packet:
+        raise ValueError("sofa_lr requires trend_sofa. Rebuild the MIMIC packet with data_preparation.prepare.")
+    trend = packet["trend_sofa"]
+    observed, _ = organ_observation_mask(packet["mask"], list(packet["features"]))
+    if trend.shape != observed.shape or trend.shape[1:] != (72, 6) or not np.isin(trend, range(5)).all():
+        raise ValueError("Expected trend_sofa with shape (stays, 72, 6) and integer grades in [0, 4].")
+    return build_sofa_trend_features(trend, observed, list(range(1, 73 - horizon)))
+
+
 def build_sofa_trend_features(
     sofa: np.ndarray,
     observation: np.ndarray,
@@ -118,6 +127,10 @@ def train_logistic_models(
     splits: dict[str, np.ndarray],
     c_grid: list[float],
 ) -> tuple[list[object], np.ndarray, list[dict]]:
+    from sklearn.linear_model import LogisticRegression
+    from sklearn.pipeline import make_pipeline
+    from sklearn.preprocessing import StandardScaler
+
     probabilities = np.full(target.shape, np.nan, dtype=np.float32)
     models = []
     selections = []

@@ -1,49 +1,119 @@
+"""MIMIC-IV source identifiers, ranges and hourly reductions (Table S2)."""
 import os
-from typing import Dict, Iterable, List
-import numpy as np
-import pandas as pd
-MAPPED_DYNAMIC = {
-    "hr": "hr",
-    "sbp": "sbp",
-    "dbp": "dbp",
-    "map": "map",
-    "rr": "rr",
-    "spo2": "spo2",
-    "temp": "temp",
-    "gcs_total": "gcs",
-    "ph": "ph",
-    "po2": "po2",
-    "pco2": "pco2",
-    "pao2fio2": "pao2fio2",
-    "lactate": "lactate",
-    "wbc": "wbc",
-    "hemoglobin": "hemoglobin",
-    "hematocrit": "hematocrit",
-    "platelet": "platelet",
-    "bun": "bun",
-    "creatinine": "creatinine",
-    "sodium": "sodium",
-    "potassium": "potassium",
-    "chloride": "chloride",
-    "aniongap": "aniongap",
-    "bicarbonate": "bicarbonate",
-    "glucose": "glucose",
-    "pt": "pt",
-    "ptt": "ptt",
-    "inr": "inr",
-    "alt": "alt",
-    "ast": "ast",
-    "bilirubin_total": "bilirubin_total",
-    "rate_dobuta": "dobutamine",
-    "rate_dopa": "dopamine",
-    "rate_epi": "epinephrine",
-    "rate_norepi": "norepinephrine",
-    "urine_output": "urineoutput",
-    "mech_vent": "vent",
+
+
+ITEMID_MAP = {
+    # --- Vitals ---
+    "hr": [220045],
+    "sbp": [220179, 220050],
+    "dbp": [220180, 220051],
+    "map": [220181, 220052, 225312],
+    "rr": [220210, 224690],
+    "spo2": [220277],
+    "temp": [223761, 223762],
+
+    # --- Components of the GCS assessment ---
+    "gcs_motor": [223901],
+    "gcs_verbal": [223900],
+    "gcs_eye": [220739],
+
+    # --- Blood Gas ---
+    "ph": [50820],
+    "po2": [50821, 220224],
+    "pco2": [50818, 220235],
+
+    # --- Labs ---
+    "lactate": [50813, 52442],
+    "wbc": [51301, 51300],
+    "platelet": [51265],
+    "hemoglobin": [51222, 50811],
+    "hematocrit": [51221, 50810],
+    "creatinine": [50912],
+    "bun": [51006],
+    "bilirubin_total": [50885],
+    "alt": [50861],
+    "ast": [50878],
+    "pt": [51274],
+    "ptt": [51275],
+    "inr": [51237],
+    "glucose": [50931, 50809],
+    "aniongap": [50868],
+    "sodium": [50983, 50824],
+    "potassium": [50971, 50822],
+    "chloride": [50902, 50806],
+    "calcium": [50893],
+    "bicarbonate": [50882],
+
+    "fio2": [223835],
+    "airway": [226732, 223849, 229314],
+    "specimen": [52033],
+    "lab_fio2": [50816],
+    "urine_output": [
+        226559, 226560, 226561, 226584, 226563, 226564, 226565, 226567,
+        226557, 226558, 227488, 227489,
+    ],
+}
+DRUGS = [221653, 221662, 221289, 221906]
+
+MIN_FEATURES = {
+    "sbp", "dbp", "map", "spo2", "po2", "ph", "platelet",
+    "hemoglobin", "hematocrit", "bicarbonate",
+}
+MAX_FEATURES = {
+    "hr", "rr", "temp", "lactate", "creatinine", "bun", "bilirubin_total",
+    "alt", "ast", "wbc", "pt", "ptt", "inr", "glucose", "aniongap",
+}
+MEAN_FEATURES = {"sodium", "potassium", "chloride", "calcium", "pco2"}
+AGG_BY_FEATURE = {
+    **{k: "mean" for k in MEAN_FEATURES},
+    **{k: "min" for k in MIN_FEATURES},
+    **{k: "max" for k in MAX_FEATURES},
+}
+
+RANGE_LIMITS = {
+    # --- Vitals ---
+    "hr": (0, 300),
+    "sbp": (1, 400),
+    "dbp": (1, 300),
+    "map": (1, 300),
+    "rr": (0, 100),
+    "spo2": (0, 100),
+    "temp": (20, 45),
+
+    # --- Blood Gas ---
+    "po2": (0, 1000),
+    "pco2": (0, 500),
+    "ph": (6.5, 8.5),
+
+    # --- Labs (Chemistry/Hematology) ---
+    "sodium": (100, 180),
+    "potassium": (0, 15),
+    "chloride": (50, 150),
+    "calcium": (0, 30),
+    "bicarbonate": (0, 60),
+    "glucose": (0, 2000),
+    "creatinine": (0, 20),
+    "bun": (0, 200),
+    "lactate": (0, 30),
+    "bilirubin_total": (0, 60),
+    "aniongap": (0, 100),
+
+    # --- Liver Enzymes ---
+    "alt": (0, 5000),
+    "ast": (0, 5000),
+
+    # --- Coagulation / Blood Counts ---
+    "wbc": (0, 200),
+    "platelet": (0, 2000),
+    "hemoglobin": (0, 30),
+    "hematocrit": (0, 100),
+    "pt": (0, 200),
+    "ptt": (0, 200),
+    "inr": (0, 20),
 }
 
 
-def _resolve_dir(base_path: str, candidates: List[str]) -> str:
+def _resolve_dir(base_path: str, candidates: list[str]) -> str:
     for name in candidates:
         path = os.path.join(base_path, name)
         if os.path.isdir(path):
@@ -59,92 +129,3 @@ def _resolve_csv(dir_path: str, stem: str) -> str:
     if os.path.isfile(gz_path):
         return gz_path
     return csv_path
-
-
-def _build_itemid_to_features(feature_names: Iterable[str]) -> Dict[int, List[str]]:
-    mapping: Dict[int, List[str]] = {}
-    itemid_map = {
-        "calcium": [50893],
-    }
-    for feature in feature_names:
-        for itemid in itemid_map.get(feature, []):
-            mapping.setdefault(int(itemid), []).append(feature)
-    return mapping
-
-
-def _attach_stay_id_for_labs(chunk: pd.DataFrame, icu_stays: pd.DataFrame, time_col: str) -> pd.DataFrame:
-    if chunk.empty:
-        return chunk
-    chunk[time_col] = pd.to_datetime(chunk[time_col], errors="coerce")
-    chunk = chunk.dropna(subset=[time_col])
-    if chunk.empty:
-        return chunk
-
-    merged = chunk.merge(icu_stays, on=["subject_id", "hadm_id"], how="inner")
-    if merged.empty:
-        return merged
-
-    merged = merged[(merged[time_col] >= merged["intime"]) & (merged[time_col] <= merged["outtime"])]
-    return merged
-
-
-def _extract_calcium(base_path: str, cohort_df: pd.DataFrame, chunksize: int) -> pd.DataFrame:
-    hosp_dir = _resolve_dir(base_path, ["mimic_hosp", "hosp", "mimic_core"])
-    icu_dir = _resolve_dir(base_path, ["mimic_icu", "icu"])
-    labevents_path = _resolve_csv(hosp_dir, "labevents")
-    icustays_path = _resolve_csv(icu_dir, "icustays")
-
-    stay_id_set = set(cohort_df["stay_id"].astype("int64").tolist())
-    icu_df = pd.read_csv(
-        icustays_path,
-        usecols=["stay_id", "subject_id", "hadm_id", "intime", "outtime"],
-    )
-    icu_df = icu_df[icu_df["stay_id"].isin(stay_id_set)].copy()
-    icu_df["intime"] = pd.to_datetime(icu_df["intime"], errors="coerce")
-    icu_df["outtime"] = pd.to_datetime(icu_df["outtime"], errors="coerce")
-    icu_df = icu_df.dropna(subset=["intime", "outtime"])
-    intime_map = icu_df.set_index("stay_id")["intime"]
-    calcium_itemids = set(_build_itemid_to_features(["calcium"]).keys())
-
-    calcium_frames: List[pd.DataFrame] = []
-    if not os.path.isfile(labevents_path):
-        raise FileNotFoundError(f"labevents not found: {labevents_path}")
-
-    for chunk in pd.read_csv(
-        labevents_path,
-        usecols=["subject_id", "hadm_id", "itemid", "charttime", "valuenum"],
-        chunksize=chunksize,
-    ):
-        chunk = chunk[chunk["itemid"].isin(calcium_itemids)]
-        if chunk.empty:
-            continue
-        labs = _attach_stay_id_for_labs(chunk, icu_df, time_col="charttime")
-        if labs.empty:
-            continue
-        labs["valuenum"] = pd.to_numeric(labs["valuenum"], errors="coerce")
-        labs = labs.dropna(subset=["valuenum"])
-        if labs.empty:
-            continue
-        labs["hour"] = ((labs["charttime"] - labs["intime"]).dt.total_seconds() // 3600).astype("Int64")
-        labs = labs[(labs["hour"] >= 0) & (labs["hour"] <= 72)]
-        if labs.empty:
-            continue
-        grouped = (
-            labs.groupby(["stay_id", "hour"])["valuenum"]
-            .mean()
-            .reset_index(name="calcium")
-        )
-        calcium_frames.append(grouped)
-
-    if not calcium_frames:
-        return pd.DataFrame(columns=["stay_id", "hour", "calcium"])
-
-    calcium_df = pd.concat(calcium_frames, ignore_index=True)
-    calcium_df = (
-        calcium_df.groupby(["stay_id", "hour"], as_index=False)["calcium"]
-        .mean()
-    )
-    calcium_df["calcium"] = calcium_df["calcium"].where(
-        (calcium_df["calcium"] >= 0) & (calcium_df["calcium"] <= 30)
-    )
-    return calcium_df.dropna(subset=["calcium"])

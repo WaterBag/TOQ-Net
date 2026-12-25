@@ -4,10 +4,7 @@ import hashlib
 from pathlib import Path
 import joblib
 import numpy as np
-import torch
-from models.network import OrganModel
-from models.sofa_trend import organ_observation_mask
-from training.train import trend_inputs
+from models.sofa_trend import organ_observation_mask, trend_inputs
 from data_preparation.targets import point_targets
 
 
@@ -16,10 +13,17 @@ def main():
     for key in ("packet","checkpoint","output"):
         p.add_argument("--"+key,type=Path,required=True)
     p.add_argument("--split",choices=["val","test","all"],required=True)
-    p.add_argument("--device",default="cuda" if torch.cuda.is_available() else "cpu")
+    p.add_argument("--device",help="Neural inference device (default: CUDA if available, else CPU)")
     a=p.parse_args()
     lr=a.checkpoint.suffix==".joblib"
-    cfg=joblib.load(a.checkpoint) if lr else torch.load(a.checkpoint,map_location="cpu",weights_only=True)
+    if lr:
+        cfg = joblib.load(a.checkpoint)
+    else:
+        import torch
+        from models.network import OrganModel
+
+        a.device = a.device or ("cuda" if torch.cuda.is_available() else "cpu")
+        cfg = torch.load(a.checkpoint, map_location="cpu", weights_only=True)
     h=cfg["horizon"]
     with np.load(a.packet) as z:
         ids=z["ids"]; dataset=str(z["dataset"])

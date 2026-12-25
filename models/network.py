@@ -4,11 +4,9 @@ import math
 import torch
 from torch import nn
 
+from . import PARAMETERS
 from .baselines import HourlyConCareBaseline, HourlyGRUNoDeltaMortalityBaseline
 from .trajectory import DenseDualAxisICUEncoder
-
-PARAMETERS = {"toq": 262405, "no_feature_transformer": 162437, "no_query": 262218,
-              "gru": 34631, "matched_gru": 262181, "iocmt": 67587, "concare": 598189}
 
 
 class OrganModel(nn.Module):

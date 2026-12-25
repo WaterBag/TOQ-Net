@@ -1,11 +1,23 @@
 """Endpoint, censoring, point-label, and data-cleaning regression tests."""
+from io import BytesIO
 from pathlib import Path
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from data_preparation.targets import endpoints, has_followup, increased
+import numpy as np
+import pandas as pd
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from data_preparation.targets import endpoints, has_followup, increased, point_targets
+from data_preparation.prepare import FEATURES, assemble, grade, renal, training_stats, write_packet
+from data_preparation.urine import coverage, score_grid, urine_arrays
+from models.sofa_trend import trend_inputs
+from test_amsterdam import AmsterdamTests
+from test_eicu import EicuRules
+from test_mimic import MimicTests
 
 
 class PointTask(unittest.TestCase):
@@ -34,92 +46,8 @@ class PointTask(unittest.TestCase):
         with self.assertRaises(ValueError):
             endpoints(0)
 
-    def test_amsterdam_bugfix_invariants(self):
-        import pandas as pd
-        from data_preparation import amsterdam as am
-
-        self.assertEqual(am.FEATURE_MAP.get(6813), ["bilirubin_total"])
-        self.assertNotIn(6812, am.FEATURE_MAP)
-        self.assertEqual(am.FEATURE_MAP.get(9960), ["hemoglobin"])
-        self.assertEqual(am.FEATURE_MAP.get(10286), ["hemoglobin"])
-        self.assertEqual(am.FEATURE_MAP.get(11423), ["hematocrit"])
-        self.assertEqual(am.FEATURE_MAP.get(11545), ["hematocrit"])
-        self.assertEqual(am.FEATURE_MAP.get(16625), ["ph"])
-        for apache_id in (13076, 14471, 16629):
-            self.assertNotIn(apache_id, am.FEATURE_MAP)
-            self.assertNotIn(apache_id, am.FIO2_SUPPORT_ITEMIDS)
-        self.assertEqual(am.FEATURE_MAP.get(6789), ["inr"])
-        self.assertEqual(am.RANGE_LIMITS.get("orig_urineoutput")[0], 0)
-        # Intubated GCS verbal codes must never drop below 1
-        self.assertEqual(am.GCS_COMPONENT_ITEMS[19637][1](9), 1)
-        self.assertEqual(am.GCS_COMPONENT_ITEMS[19640][1](15), 1)
-        # Interval alignment must subtract admittedat
-        grid = pd.DataFrame({"admissionid": [1, 1, 1], "hour": [0, 1, 2]})
-        admitted = {1: 100 * am.MS_PER_HOUR}
-        intervals = pd.DataFrame({"admissionid": [1], "start": [101 * am.MS_PER_HOUR], "stop": [102 * am.MS_PER_HOUR]})
-        am.add_interval_feature(grid, intervals, "orig_vent", admitted)
-        self.assertTrue(pd.isna(grid.loc[0, "orig_vent"]))
-        self.assertEqual(grid.loc[1, "orig_vent"], 1.0)
-        self.assertTrue(pd.isna(grid.loc[2, "orig_vent"]))
-
-    def test_mimic_temp_and_arterial_po2_fixes(self):
-        import pandas as pd
-        from data_preparation import mimic_hourly as mh
-
-        self.assertNotIn(223835, mh.ITEMID_MAP["ph"])
-        self.assertNotIn(50831, mh.ITEMID_MAP["ph"])
-        self.assertEqual(mh.ITEMID_MAP["calcium"], [50893])
-        # Fahrenheit temp (98.6 F -> 37.0 C) must survive conversion before (20, 45) filtering
-        chunk = pd.DataFrame({
-            "stay_id": [1, 1],
-            "itemid": [223761, 223762],
-            "charttime": ["2020-01-01 00:30:00", "2020-01-01 01:30:00"],
-            "valuenum": [98.6, 37.5],
-        })
-        intime_map = pd.Series(pd.to_datetime(["2020-01-01 00:00:00"]), index=[1])
-        mean_acc, min_acc, max_acc, sum_acc = {}, {}, {}, {}
-        mh._process_chunk(
-            chunk, "charttime", "valuenum", intime_map, {1},
-            {223761: ["temp"], 223762: ["temp"]},
-            mean_acc, min_acc, max_acc, sum_acc,
-        )
-        self.assertIn("temp", max_acc)
-        self.assertAlmostEqual(float(max_acc["temp"].loc[(1, 0), "value"]), 37.0, places=4)
-        self.assertAlmostEqual(float(max_acc["temp"].loc[(1, 1), "value"]), 37.5, places=4)
-
-        # Lab PO2 (50821) and PaCO2 (50818) must keep only arterial specimen_ids
-        lab_chunk = pd.DataFrame({
-            "specimen_id": [10, 20, 10, 20, 30],
-            "itemid": [50821, 50821, 50818, 50818, 50820],
-            "valuenum": [95.0, 42.0, 40.0, 48.0, 7.38],
-        })
-        filtered = mh._filter_arterial_po2_labs(lab_chunk, {10})
-        self.assertEqual(filtered["specimen_id"].tolist(), [10, 10, 30])
-        self.assertEqual(mh.ITEMID_MAP["urine_output"], [226559, 226560, 226561, 226567])
-
-    def test_amsterdam_fio2_deduplication_is_order_invariant(self):
-        import pandas as pd
-        from data_preparation import amsterdam as am
-
-        tbl = pd.DataFrame({
-            "admissionid": [1, 1, 1],
-            "fio2_measuredat": [1000.0, 1000.0, 1000.0],
-            "itemid": [12282, 12279, 8845],
-            "fio2": [0.40, 0.55, 0.30],
-            "ventilatory_support": [True, True, False],
-        })
-        a = am.deduplicate_fio2_table(tbl)
-        b = am.deduplicate_fio2_table(tbl.iloc[::-1].reset_index(drop=True))
-        self.assertEqual(len(a), 1)
-        self.assertEqual(float(a["fio2"].iloc[0]), 0.55)
-        self.assertEqual(float(b["fio2"].iloc[0]), 0.55)
-
     def test_eicu_infection_regex_and_sofa_filter(self):
-        import pandas as pd
-        try:
-            from data_preparation import eicu
-        except ImportError as exc:
-            self.skipTest(f"Optional eICU dependency missing: {exc}")
+        from data_preparation import eicu
 
         self.assertIsNone(eicu.INFECTION_RE.search("routine labs"))
         self.assertIsNone(eicu.INFECTION_RE.search("saline solution"))
@@ -136,11 +64,7 @@ class PointTask(unittest.TestCase):
         self.assertEqual(s_out["stay_id"].unique().tolist(), [2])
 
     def test_fixed_read_prediction_allows_short_stay_at_long_horizon(self):
-        import numpy as np
-        try:
-            from evaluation.fixed import read_prediction
-        except ImportError as exc:
-            self.skipTest(f"Optional evaluation dependency missing: {exc}")
+        from evaluation.fixed import read_prediction
 
         # Horizon 16h -> 56 queries; stay 0 has valid queries, stay 1 has 0 valid queries
         m = np.zeros((2, 56), dtype=bool)
@@ -148,11 +72,164 @@ class PointTask(unittest.TestCase):
         p = np.full((2, 56, 6), 0.1, dtype=np.float32)
         y = np.zeros((2, 56, 6), dtype=np.uint8)
         obs = np.ones((2, 56, 6), dtype=bool)
-        with tempfile.TemporaryDirectory() as td:
-            fp = Path(td) / "pred.npz"
-            np.savez(fp, prob=p, target=y, mask=m, observed=obs, ids=np.array([101, 102]), horizon=16)
-            d = read_prediction(fp)
-            self.assertEqual(d["mask"].shape, (2, 56))
+        fp = BytesIO()
+        np.savez(fp, prob=p, target=y, mask=m, observed=obs, ids=np.array([1, 2]), horizon=16)
+        fp.seek(0)
+        d = read_prediction(fp)
+        self.assertEqual(d["mask"].shape, (2, 56))
+
+
+class HourlyScores(unittest.TestCase):
+    def test_exact_lab_boundaries(self):
+        for dtype in (np.float32, np.float64):
+            for cuts in ([1.2, 2, 6, 12], [1.2, 2, 3.5, 5]):
+                exact = np.asarray([cuts], dtype=dtype)
+                np.testing.assert_array_equal(grade(exact, cuts), [[1, 2, 3, 4]])
+                np.testing.assert_array_equal(grade(np.nextafter(exact, 0), cuts), [[0, 1, 2, 3]])
+            platelets = np.array([[np.nan, 150, 149, 100, 99, 50, 49, 20, 19, np.nan]], dtype=dtype)
+            np.testing.assert_array_equal(grade(platelets, [150, 100, 50, 20], True),
+                                          [[0, 0, 1, 1, 2, 2, 3, 3, 4, 4]])
+
+    def test_renal_updates_and_resets(self):
+        creat = np.full((2, 72), np.nan, dtype=np.float32)
+        urine = np.full_like(creat, np.nan)
+        creat[0, [1, 26, 30]] = [1.2, 2., 5.]
+        urine[0, [22, 23, 28, 29]] = [100, 199, 200, 500]
+        urine[1, [23, 28, 33]] = [499, 0, 500]
+        base, score = renal(creat, urine)
+        self.assertEqual(score[0, [0, 1, 22, 23, 24, 25, 26, 28, 29, 30]].tolist(),
+                         [0, 1, 1, 4, 4, 4, 2, 3, 2, 4])
+        self.assertEqual(score[1, [22, 23, 25, 28, 29, 32, 33]].tolist(), [0, 3, 3, 4, 4, 4, 0])
+        self.assertEqual(base[0, 24], 1)
+
+    def test_coverage_bounds_net_and_hourly_max(self):
+        rows = [(0, 23, 220), (1, 30, 300), (2, 23, 220), (3, 30.01, 300),
+                (4, 1, -10), (4, 24, 110), (5, 1, -10), (5, 1, 40), (5, 24, 90),
+                (6, 0, 100), (6, 23, 100), (6, 23.5, 130), (7, 22, 500),
+                (8, 1, 200), (8, 7, 100), (8, 30, 190)]
+        events = pd.DataFrame(rows, columns=["pos", "t", "vol"])
+        windows = coverage(events, np.array([1., 0, 1.01, 0, 0, 0, 0, 0, 0]))
+        grid = score_grid(windows, 9)
+        self.assertAlmostEqual(grid[0, 23], 240.)
+        self.assertAlmostEqual(grid[1, 30], 240.)
+        self.assertTrue(np.isnan(grid[[2, 3, 4, 7]]).all())
+        self.assertEqual(grid[5, 24], 120.)
+        self.assertAlmostEqual(grid[6, 23], max(200 * 24 / 23, 230 * 24 / 23.5))
+        self.assertEqual(grid[8, 30], 240.)
+
+    def test_released_volume_and_no_retroactive_urine(self):
+        events = pd.DataFrame([(0, 1., 24., 400.), (0, 23., 23., 100.), (0, 25., 25., -50.),
+                               (0, 26., np.nan, 100.), (0, 30., 30., 500.)],
+                              columns=["pos", "t", "available", "vol"])
+        measured, available, trend = urine_arrays(events, np.array([30.]), np.array([0.]))
+        self.assertAlmostEqual(measured[0, 23], 500 * 24 / 23)
+        self.assertAlmostEqual(trend[0, 23], 100 * 24 / 23)
+        self.assertTrue(np.isnan(trend[0, 24]))
+        self.assertEqual(np.flatnonzero(np.isfinite(available[0])).tolist(), [23, 24])
+        self.assertEqual(available[0, 24], 400.)
+
+
+def synthetic_core():
+    values = np.full((10, 72, 38), np.nan, dtype=np.float32)
+    values[:, 0] = 1.
+    values[:, :, [16, 18, 31]] = np.nan
+    raw = values.copy()
+    raw[:, 0, [16, 18, 31]] = [90., 2., 6.]
+    values[:, 2, [16, 18, 31]] = [90., 2., 6.]
+    values[:, 5, :] = 1000.
+    urine = pd.DataFrame({"pos": [0], "t": [1.], "available": [2.], "vol": [100.]})
+    core = dict(ids=np.arange(len(raw)), fu=np.full(len(raw), 5.5), first=np.zeros(len(raw)),
+                raw=raw, x=values, urine=urine)
+    for key in ("resp", "cv", "cns", "resp_available", "cv_available", "cns_available"):
+        core[key] = np.zeros((len(raw), 72), dtype=np.int8)
+    return core
+
+
+class PacketTests(unittest.TestCase):
+    def test_clocks_baseline_and_complete_hours(self):
+        for dataset in ("mimic", "eicu", "amsterdam"):
+            packet, x, baseline = assemble(dataset, synthetic_core())
+            self.assertEqual(x[0, 0, 16], 90.)
+            self.assertTrue(np.isnan(x[0, 2, 16]) and np.isnan(x[0, 0, 18]))
+            self.assertEqual(x[0, 2, 18], 2.)
+            self.assertTrue(np.isnan(x[:, 5:]).all())
+            self.assertEqual(baseline.creatinine.iloc[0], 2.)
+            self.assertEqual(packet["sofa"][0, 0].tolist(), [0, 2, 3, 0, 0, 2])
+            if dataset == "mimic":
+                self.assertEqual(packet["trend_sofa"][0, 0].tolist(), [0, 2, 0, 0, 0, 0])
+                self.assertEqual(packet["trend_sofa"][0, 2].tolist(), [0, 2, 3, 0, 0, 2])
+                self.assertFalse(np.shares_memory(packet["sofa"], packet["trend_sofa"]))
+            else:
+                self.assertNotIn("trend_sofa", packet)
+
+    def test_statistics_exclude_partial_and_held_out_hours(self):
+        core = synthetic_core()
+        core["x"][:, 1, 0] = 3.
+        core["x"][np.random.default_rng(11).permutation(10)[7:], 0, :] = 900.
+        core["urine"] = pd.DataFrame(dict(pos=np.arange(10), t=1., available=2., vol=10.))
+        packet, x, _ = assemble("mimic", core)
+        mean, std = training_stats(x, packet["train"])
+        self.assertEqual((mean[0], std[0]), (2., 1.))
+        self.assertEqual((mean[16], std[16]), (90., 1.))
+        self.assertEqual(mean.dtype, np.float64)
+
+    def test_packet_round_trip_and_frozen_scaler(self):
+        core = synthetic_core()
+        core["urine"] = pd.DataFrame(dict(pos=np.arange(10), t=1., available=2., vol=10.))
+        core["raw"][:, 0, 18] = 3.5
+        core["x"][:, 2, 18] = np.nan
+        core["x"][:, 3, 18] = 2.
+        with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+            work = Path(tmp)
+            args = SimpleNamespace(dataset="mimic", work=work, output=work / "mimic.npz",
+                                   stats=work / "mimic_stats.npz")
+            write_packet(args, core)
+            baseline = pd.read_csv(work / "first24.csv")
+            self.assertEqual(baseline.shape, (10, 12))
+            self.assertEqual(baseline.creatinine.iloc[0], 3.5)
+            with np.load(args.output) as packet:
+                self.assertEqual(list(packet["features"]), FEATURES)
+                self.assertEqual(packet["sofa"][0, 0, 5], 3)
+                self.assertEqual(packet["trend_sofa"][0, 0, 5], 0)
+                self.assertEqual(packet["trend_sofa"][0, 3, 5], 2)
+                self.assertFalse(packet["mask"][:, 5:].any())
+                self.assertFalse(packet["value"][~packet["mask"]].any())
+            core["x"][:, 0, 0] = 100.
+            for dataset in ("eicu", "amsterdam"):
+                args.dataset, args.output = dataset, work / (dataset + ".npz")
+                write_packet(args, core)
+                with np.load(args.output) as packet:
+                    self.assertNotIn("trend_sofa", packet.files)
+                    self.assertEqual(packet["value"][0, 0, 0], 5.)
+                    self.assertEqual(packet["value"].dtype, np.float32)
+            with np.load(args.stats) as stats:
+                self.assertEqual(stats["mean"][0], 1.)
+                self.assertEqual(stats["std"][0], 1.)
+
+    def test_eicu_partial_hour_is_for_entry_only(self):
+        core = synthetic_core()
+        core["raw"][:] = np.nan
+        core["cv"][0, 5] = 2
+        core["cv"][1, 6] = 2
+        packet, x, _ = assemble("eicu", core)
+        self.assertEqual(packet["ids"].tolist(), [0])
+        self.assertTrue(np.isnan(x[:, 5:]).all())
+        _, valid = point_targets(packet["sofa"], packet["followup"], 4)
+        self.assertEqual(valid.sum(), 1)
+
+    def test_trend_features_never_use_label_sofa(self):
+        packet, x, _ = assemble("mimic", synthetic_core())
+        packet["mask"] = np.isfinite(x)
+        inputs = trend_inputs(packet, 4)
+        np.testing.assert_array_equal(inputs[..., 0], packet["trend_sofa"][:, :68])
+        packet["sofa"][:] = 4
+        np.testing.assert_array_equal(trend_inputs(packet, 4), inputs)
+        packet["trend_sofa"][0, 0, 0] = 5
+        with self.assertRaisesRegex(ValueError, "trend_sofa"):
+            trend_inputs(packet, 4)
+        del packet["trend_sofa"]
+        with self.assertRaisesRegex(ValueError, "trend_sofa"):
+            trend_inputs(packet, 4)
 
 
 if __name__ == "__main__":

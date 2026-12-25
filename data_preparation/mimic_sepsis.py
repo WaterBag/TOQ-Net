@@ -1,4 +1,4 @@
-"""Derive the MIMIC Sepsis-3 cohort source from authorized raw hospital and ICU tables."""
+"""Derive MIMIC Sepsis-3, ventilation intervals and urine coverage origins."""
 import argparse
 from pathlib import Path
 
@@ -34,6 +34,9 @@ def main():
         for name in ("sepsis_prerequisites", "suspicion_of_infection", "sepsis3"):
             conn.execute((sql / (name + ".sql")).read_text(encoding="utf-8"))
         conn.table("mimiciv_derived.sepsis3").write_csv(str(args.output), header=True)
+        for name in ("icustay_times", "ventilation"):
+            conn.table(f"mimiciv_derived.{name}").write_csv(
+                str(args.output.with_name(f"{name}.csv")), header=True)
 
 
 if __name__ == "__main__":
